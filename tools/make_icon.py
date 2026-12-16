@@ -19,15 +19,23 @@ ARROW = [
 ]
 
 
-def outline():
-    for i, (x, y, radius) in enumerate(ARROW):
+def outline(size):
+    points = ARROW.copy()
+    if size < 64:
+        # Align the arrow tip with a pixel centre. The tilted shaft and the
+        # space between the arrows keep their original positions.
+        x, y, radius = points[0]
+        tip = 5.44 * size / 16
+        shift = (int(tip) + .5 - tip) * 16 / size
+        points[0] = (x + shift, y - .10 * 16 / size, radius)
+    for i, (x, y, radius) in enumerate(points):
         def trim(point):
             dx, dy = point[0] - x, point[1] - y
             scale = radius / hypot(dx, dy)
             return x + dx * scale, y + dy * scale
 
-        ax, ay = trim(ARROW[i - 1])
-        bx, by = trim(ARROW[(i + 1) % len(ARROW)])
+        ax, ay = trim(points[i - 1])
+        bx, by = trim(points[(i + 1) % len(points)])
         for step in range(17):
             t = step / 16
             u = 1 - t
@@ -37,9 +45,9 @@ def outline():
 def coverage(size):
     # Integrate the silhouette and the angled fold separately. Rendering
     # every resolution directly keeps the two arrows distinct even at 16 px.
-    samples = 12 if size <= 48 else 6
+    samples = 16 if size < 64 else 6
     scale = 16 / (size * samples)
-    path = list(outline())
+    path = list(outline(size))
     edges = list(zip(path, path[1:] + path[:1]))
     body = [0] * (size * size)
     shade = body.copy()
@@ -80,8 +88,20 @@ def pixels(size):
             amber = blend((255, 202, 29), (255, 109, 0), z/5)
             bright = blend(amber, (231, 52, 7), (z-5)/8.5)
             dark = blend((255, 128, 0), (183, 44, 9), z/12)
+            alpha = area / count
+            if size < 64:
+                # Narrow the antialiased edge at native taskbar sizes. A
+                # small coverage bias keeps tips and diagonal cuts visible.
+                strength = min(1, 30 / size)
+                alpha = min(1, max(0, (alpha - .46) * (1 + .60*strength) + .46 + .04*strength))
+                depth = min(1, max(0, (depth - .5) * (1 + .45*strength) + .5))
+                bright = blend(bright, (255, 139, 4), .10 * strength)
+                dark = blend(dark, (159, 30, 4), .17 * strength)
+            if not alpha:
+                line.extend(b'\0\0\0\0')
+                continue
             line.extend(round(c) for c in blend(bright, dark, .13 + .43*depth))
-            line.append(round(255 * area / count))
+            line.append(round(255 * alpha))
         yield bytes(line)
 
 
@@ -96,9 +116,11 @@ def png(size, rows):
 
 def image(size):
     rows = list(pixels(size))
-    if size >= 128:
+    # Keep the original 64px DIB intact. Store the extra high-DPI sizes as
+    # compressed PNG resources to keep the executable compact.
+    if size > 48 and size != 64:
         return png(size, rows)
-    # Store smaller sizes as 32-bit DIBs for Tk and the Windows shell.
+    # Store smaller sizes as 32-bit DIBs for the Windows shell.
     header = pack('<IiiHHIIiiII', 40, size, 2*size, 1, 32, 0, 4*size*size, 0, 0, 0, 0)
     bgra, mask = bytearray(), bytearray()
     for row in reversed(rows):
@@ -113,7 +135,9 @@ def image(size):
 
 
 def build(path):
-    sizes = (16, 20, 24, 28, 32, 40, 48, 64, 128, 256)
+    # Common Windows 16/24/32 px icons at 100%, 125%, 150%, 175%, 200%,
+    # 225%, 250%, and 300% scaling. Avoid shell downsampling at these sizes.
+    sizes = (16, 20, 24, 28, 30, 32, 36, 40, 42, 48, 54, 56, 60, 64, 72, 80, 96, 128, 256)
     directory = bytearray(pack('<HHH', 0, 1, len(sizes)))
     start = 6 + 16*len(sizes)
     body = bytearray()
@@ -129,4 +153,7 @@ if __name__ == '__main__':
     root = Path(__file__).resolve().parents[1]
     build(root / 'icon.ico')
     (root / 'assets').mkdir(exist_ok=True)
-    (root / 'assets' / 'icon.png').write_bytes(image(128))
+    preview = root / 'assets' / 'icon.png'
+    data = image(128)
+    if not preview.exists() or preview.read_bytes() != data:
+        preview.write_bytes(data)

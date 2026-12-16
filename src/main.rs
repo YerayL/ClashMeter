@@ -3,6 +3,7 @@
 
 mod aliases;
 mod capture;
+mod icons;
 mod paint;
 mod profiles;
 mod report;
@@ -663,6 +664,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     match msg {
         WM_ERASEBKGND => return 1,
+        WM_GETICON if lp > 0 => {
+            if let Some(icon) = icons::at_dpi(wp as u32, lp as u32) {
+                return icon as isize;
+            }
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             return 0;
@@ -677,6 +683,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_DPICHANGED => {
+            icons::attach(hwnd, (wp & 0xffff) as u32);
             let r = *(lp as *const RECT);
             SetWindowPos(
                 hwnd,
@@ -843,20 +850,8 @@ unsafe fn run() -> Result<(), String> {
     if hwnd.is_null() {
         return Err("无法创建主窗口".into());
     }
-    let small = LoadImageW(
-        module,
-        1 as *const u16,
-        IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON),
-        GetSystemMetrics(SM_CYSMICON),
-        LR_SHARED,
-    );
-    let tray_icon = if small.is_null() {
-        icon
-    } else {
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
-        small
-    };
+    icons::attach(hwnd, GetDpiForWindow(hwnd));
+    let tray_icon = icons::at_dpi(ICON_SMALL, GetDpiForSystem()).unwrap_or(icon);
     paint::caption(hwnd);
     let edit = CreateWindowExW(
         0,
