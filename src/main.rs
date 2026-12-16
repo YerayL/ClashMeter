@@ -3,6 +3,7 @@
 
 mod aliases;
 mod capture;
+mod i18n;
 mod icons;
 mod paint;
 mod profiles;
@@ -12,6 +13,7 @@ mod services;
 mod storage;
 mod tray;
 
+use i18n::{tr, Language};
 use paint::{scale, units, Fonts, Layout, LIST, STEP};
 use report::{Panel, Report, View, PERIODS};
 use std::{
@@ -43,7 +45,7 @@ use windows_sys::{
 
 /// Outbound class, application, destination and source device, in that order.
 pub type Rows = BTreeMap<(String, String, String, String), [u64; 2]>;
-type Frame = Result<capture::Sample, String>;
+type Frame = Result<capture::Sample, capture::Failure>;
 const MENU: u32 = WM_APP + 50;
 const SHOW: u32 = WM_APP + 51;
 const EXIT: u32 = WM_APP + 52;
@@ -55,6 +57,8 @@ const EDIT_RULES: u32 = WM_APP + 57;
 const SETTINGS: usize = 1;
 const DATES: usize = 2;
 const SOURCES: usize = 3;
+const SET_ENGLISH: usize = 9;
+const SET_CHINESE: usize = 10;
 const TIMER: usize = 7;
 
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -95,6 +99,11 @@ fn sampler() -> mpsc::Receiver<Frame> {
     rx
 }
 
+enum HistoryError {
+    Read,
+    Write,
+}
+
 struct App {
     hwnd: HWND,
     edit: HWND,
@@ -109,9 +118,8 @@ struct App {
     book: Book,
     rx: mpsc::Receiver<Frame>,
     last_save: Instant,
-    status: String,
-    connected: bool,
-    error: String,
+    status: Option<Result<usize, capture::Failure>>,
+    error: Option<HistoryError>,
     period: String,
     view: View,
     report: Report,
@@ -122,6 +130,31 @@ struct App {
 }
 
 impl App {
+    fn status_label(&self) -> String {
+        match self.error {
+            Some(HistoryError::Read) => {
+                return tr("Cannot read history", "无法读取历史记录").into()
+            }
+            Some(HistoryError::Write) => {
+                return tr("Cannot save history", "历史记录写入失败").into()
+            }
+            None => (),
+        }
+        match self.status {
+            None => tr("Connecting…", "正在连接").into(),
+            Some(Err(e)) => e.label(),
+            Some(Ok(count)) => {
+                let en = if self.layout.w < 980 {
+                    "active"
+                } else if count == 1 {
+                    "active connection"
+                } else {
+                    "active connections"
+                };
+                format!("{count} {}", tr(en, "条活动连接"))
+            }
+        }
+    }
     fn visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
     }
@@ -145,7 +178,7 @@ impl App {
                 self.clamp();
                 self.dirty = false;
             }
-            Err(_) => self.error = "无法读取历史记录".into(),
+            Err(_) => self.error = Some(HistoryError::Read),
         }
         self.redraw();
     }
@@ -170,6 +203,15 @@ impl App {
         self.layout = Layout::new(self.hwnd, dpi);
         let (l, r) = self.layout.edit();
         unsafe {
+            let cue = tr(
+                if r - l < 166 {
+                    "Search"
+                } else {
+                    "Search  (Ctrl+F)"
+                },
+                "搜索  (Ctrl+F)",
+            );
+            SendMessageW(self.edit, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as isize);
             SendMessageW(self.edit, WM_SETFONT, self.fonts.0[6] as usize, 1);
             MoveWindow(
                 self.edit,
@@ -190,31 +232,23 @@ impl App {
         while let Ok(frame) = self.rx.try_recv() {
             match frame {
                 Ok(s) => {
-                    let status = format!("{} 条活动连接", s.count);
-                    self.dirty |= !self.connected
-                        || status != self.status
-                        || self.period == "当前连接"
+                    self.dirty |= self.status != Some(Ok(s.count))
+                        || self.period == PERIODS[1]
                         || !s.delta.is_empty()
                         || s.change != [0, 0];
-                    self.status = status;
-                    self.connected = true;
+                    self.status = Some(Ok(s.count));
                     self.book.accept(s.live, s.delta, s.change);
                 }
                 Err(e) => {
-                    self.dirty |= self.connected || self.status != e;
-                    self.status = e;
-                    self.connected = false;
+                    self.dirty |= self.status != Some(Err(e));
+                    self.status = Some(Err(e));
                     self.book.accept(Rows::new(), Rows::new(), [0, 0]);
                 }
             }
         }
         if self.last_save.elapsed() >= Duration::from_secs(10) {
             self.dirty = true;
-            self.error = if self.book.flush().is_err() {
-                "历史记录写入失败".into()
-            } else {
-                String::new()
-            };
+            self.error = self.book.flush().err().map(|_| HistoryError::Write);
             self.last_save = Instant::now();
         }
         if self.dirty && self.visible() {
@@ -303,10 +337,10 @@ impl App {
                     return;
                 }
             }
-            if (m.w - 90..m.w - 16).contains(&x) {
+            if m.settings().contains(&x) {
                 post(self.hwnd, MENU, SETTINGS);
             }
-            if (m.w - 232..m.w - 99).contains(&x) {
+            if m.dates().contains(&x) {
                 post(self.hwnd, MENU, DATES);
             }
         } else if (65..157).contains(&y) {
@@ -320,15 +354,15 @@ impl App {
             }
         } else if (170..218).contains(&y) && x < m.mid {
             match x {
-                _ if (28..m.mid - 143).contains(&x) && self.view.panel == Panel::Services => {
+                _ if (28..m.action().start).contains(&x) && self.view.panel == Panel::Services => {
                     post(self.hwnd, MENU, SOURCES);
                 }
-                _ if x >= m.mid - 88 && x < m.mid - 6 => {
+                _ if x >= m.action().end && x < m.mid - 6 => {
                     self.view.selected = None;
                     self.offset[1] = 0;
                     self.render();
                 }
-                _ if (m.mid - 143..m.mid - 88).contains(&x) => {
+                _ if m.action().contains(&x) => {
                     if self.view.panel == Panel::Services {
                         post(self.hwnd, EDIT_RULES, 0);
                     } else {
@@ -428,10 +462,22 @@ impl App {
                 post(self.hwnd, EDIT_RULES, 0);
                 return Ok(());
             }
+            SET_ENGLISH => prefs.language = Language::English,
+            SET_CHINESE => prefs.language = Language::Chinese,
             _ => return Ok(()),
+        }
+        if prefs == self.prefs {
+            return Ok(());
         }
         prefs.save(&self.dir)?;
         self.prefs = prefs;
+        if matches!(command, SET_ENGLISH | SET_CHINESE) {
+            prefs.language.apply();
+            self.fonts = Fonts::new(self.dpi);
+            self.hover = None;
+            self.resize();
+            self.render();
+        }
         if command == 1 {
             self.view.split = prefs.split_profiles;
             self.view.opened.clear();
@@ -593,17 +639,61 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     };
     if kind == SETTINGS {
-        item(8, "服务规则…", false, true);
-        item(1, "分开显示浏览器独立目录", prefs.split_profiles, true);
+        let languages = CreatePopupMenu();
+        if !languages.is_null() {
+            // Each language keeps its own name, even when the other is active.
+            for (id, lang, name) in [
+                (SET_ENGLISH, Language::English, "English"),
+                (SET_CHINESE, Language::Chinese, "简体中文"),
+            ] {
+                let flags = if prefs.language == lang {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(languages, flags, id, wide(name).as_ptr());
+            }
+            if AppendMenuW(
+                menu,
+                MF_POPUP,
+                languages as usize,
+                wide(tr("Language", "语言")).as_ptr(),
+            ) == 0
+            {
+                DestroyMenu(languages);
+            }
+        }
+        item(8, tr("Service rules…", "服务规则…"), false, true);
+        item(
+            1,
+            tr("Show browser profiles separately", "分开显示浏览器独立目录"),
+            prefs.split_profiles,
+            true,
+        );
         separator();
-        item(4, "开机自启", storage::startup_enabled(), true);
-        item(3, "启动时隐藏到托盘", prefs.start_hidden, tray);
-        item(2, "关闭窗口时隐藏到托盘", prefs.close_to_tray, tray);
+        item(
+            4,
+            tr("Start at sign-in", "开机自启"),
+            storage::startup_enabled(),
+            true,
+        );
+        item(
+            3,
+            tr("Start in tray", "启动时隐藏到托盘"),
+            prefs.start_hidden,
+            tray,
+        );
+        item(
+            2,
+            tr("Minimize to tray on close", "关闭窗口时隐藏到托盘"),
+            prefs.close_to_tray,
+            tray,
+        );
         separator();
-        item(5, "隐藏到托盘", false, tray);
-        item(6, "打开数据目录", false, true);
+        item(5, tr("Hide to tray", "隐藏到托盘"), false, tray);
+        item(6, tr("Open data folder", "打开数据目录"), false, true);
         separator();
-        item(7, "退出", false, true);
+        item(7, tr("Exit", "退出"), false, true);
     } else if kind == SOURCES {
         // A live refresh may reorder devices while the native menu is open.
         // Resolve the command against this menu's snapshot, never the new report.
@@ -619,13 +709,13 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
             if i == PERIODS.len() {
                 separator();
             }
-            item(100 + i, d, *d == period, true);
+            item(100 + i, report::period_label(d), *d == period, true);
         }
     }
     let (x, y, align) = match kind {
         SOURCES => (28, 212, TPM_LEFTALIGN),
         SETTINGS => (m.w - 18, 54, TPM_RIGHTALIGN),
-        _ => (m.w - 100, 54, TPM_RIGHTALIGN),
+        _ => (m.dates().end, 54, TPM_RIGHTALIGN),
     };
     let mut pt = POINT {
         x: scale(x, dpi),
@@ -784,7 +874,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }) {
                 if MessageBoxW(
                     hwnd,
-                    w!("当前统计尚未写入磁盘，仍要退出吗？"),
+                    wide(tr(
+                        "Some traffic data has not been saved. Exit anyway?",
+                        "当前统计尚未写入磁盘，仍要退出吗？",
+                    ))
+                    .as_ptr(),
                     w!("ClashMeter"),
                     MB_ICONWARNING | MB_YESNO,
                 ) != IDYES
@@ -808,13 +902,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 unsafe fn run() -> Result<(), String> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法定位用户数据目录")?)
-        .join("ClashMeter");
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(tr(
+        "Could not locate the user data folder",
+        "无法定位用户数据目录",
+    ))?)
+    .join("ClashMeter");
+    let prefs = Settings::load(&dir);
+    prefs.language.apply();
     let Some(instance) = tray::acquire(&dir)? else {
         return Ok(());
     };
     let book = Book::open(&dir)?;
-    let prefs = Settings::load(&dir);
     let module = GetModuleHandleW(null());
     let icon = LoadIconW(module, 1 as *const u16);
     let class = w!("ClashMeterWindow");
@@ -828,7 +926,7 @@ unsafe fn run() -> Result<(), String> {
         ..zeroed()
     };
     if RegisterClassW(&wc) == 0 {
-        return Err("无法注册窗口类".into());
+        return Err(tr("Could not register the window class", "无法注册窗口类").into());
     }
     let dpi = GetDpiForSystem().max(96) as i32;
     let width = scale(1140, dpi).min(GetSystemMetrics(SM_CXSCREEN) - 32);
@@ -848,7 +946,7 @@ unsafe fn run() -> Result<(), String> {
         null(),
     );
     if hwnd.is_null() {
-        return Err("无法创建主窗口".into());
+        return Err(tr("Could not create the main window", "无法创建主窗口").into());
     }
     icons::attach(hwnd, GetDpiForWindow(hwnd));
     let tray_icon = icons::at_dpi(ICON_SMALL, GetDpiForSystem()).unwrap_or(icon);
@@ -868,13 +966,21 @@ unsafe fn run() -> Result<(), String> {
         null(),
     );
     if edit.is_null() {
-        return Err("无法创建搜索框".into());
+        return Err(tr("Could not create the search field", "无法创建搜索框").into());
     }
-    SendMessageW(edit, EM_SETCUEBANNER, 1, w!("搜索  (Ctrl+F)") as isize);
     let tray = Tray::new(hwnd, tray_icon);
     let aliases = aliases::load(&dir);
     let rules = services::Rules::load(&dir).unwrap_or_else(|err| {
-        alert(hwnd, &format!("{err}\n本次仅使用内置服务规则。"));
+        alert(
+            hwnd,
+            &format!(
+                "{err}\n{}",
+                tr(
+                    "Only built-in rules are active for this session.",
+                    "本次仅使用内置服务规则。"
+                )
+            ),
+        );
         services::Rules::default()
     });
     let background =
@@ -893,9 +999,8 @@ unsafe fn run() -> Result<(), String> {
         book,
         rx: sampler(),
         last_save: Instant::now(),
-        status: "正在连接".into(),
-        connected: false,
-        error: String::new(),
+        status: None,
+        error: None,
         period: PERIODS[0].into(),
         view: View {
             aliases,

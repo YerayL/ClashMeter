@@ -1,4 +1,5 @@
 //! Windows-local history, preferences, and opt-in launch at sign-in.
+use crate::i18n::{tr, Language};
 use crate::Rows;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,14 +72,14 @@ macro_rules! sqlite_api {
                                    LOAD_LIBRARY_SEARCH_SYSTEM32)
                 };
                 if handle.is_null() {
-                    return Err(format!("无法加载 Windows SQLite 组件：{}", io::Error::last_os_error()));
+                    return Err(format!("{} {}", tr("Unable to load Windows SQLite.", "无法加载 Windows SQLite 组件。"), io::Error::last_os_error()));
                 }
                 let library = Library(handle);
                 Ok(Self {
                     $($name: {
                         let symbol = unsafe {
                             GetProcAddress(handle, concat!(stringify!($name), "\0").as_ptr())
-                        }.ok_or(concat!("Windows SQLite 组件缺少 ", stringify!($name)))?;
+                        }.ok_or(tr(concat!("Windows SQLite is missing ",stringify!($name)),concat!("Windows SQLite 组件缺少 ", stringify!($name))))?;
                         // The C ABI and arguments below match the SQLite exports.
                         unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize,
                                                        unsafe extern "C" fn($($arg),*) -> $ret>(symbol) }
@@ -139,14 +140,17 @@ impl Drop for Database {
 
 impl Database {
     fn open(path: &Path) -> Result<Self> {
-        let file =
-            CString::new(path.to_str().ok_or("数据库路径无效")?).map_err(|_| "数据库路径无效")?;
+        let file = CString::new(
+            path.to_str()
+                .ok_or(tr("Invalid database path", "数据库路径无效"))?,
+        )
+        .map_err(|_| tr("Invalid database path", "数据库路径无效"))?;
         let mut handle = ptr::null_mut();
         let api = Sqlite::load()?;
         // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
         let status = unsafe { (api.sqlite3_open_v2)(file.as_ptr(), &mut handle, 6, ptr::null()) };
         if handle.is_null() {
-            return Err("无法打开本地数据库".into());
+            return Err(tr("Could not open the local database", "无法打开本地数据库").into());
         }
         let db = Self { handle, api };
         db.check(status)?;
@@ -162,7 +166,7 @@ impl Database {
         }
         let p = unsafe { (self.api.sqlite3_errmsg)(self.handle) };
         if p.is_null() {
-            return Err(format!("SQLite 错误 {code}"));
+            return Err(format!("{} {code}", tr("SQLite error", "SQLite 错误")));
         }
         Err(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
     }
@@ -179,7 +183,7 @@ impl Database {
             )
         })?;
         if stmt.is_null() {
-            return Err("SQL 语句为空".into());
+            return Err(tr("Empty SQL statement", "SQL 语句为空").into());
         }
         Ok(Statement { db: self, stmt })
     }
@@ -251,7 +255,7 @@ impl Drop for Statement<'_> {
 
 impl Statement<'_> {
     fn text(&self, index: c_int, value: &str) -> Result<()> {
-        let len = c_int::try_from(value.len()).map_err(|_| "字段过长")?;
+        let len = c_int::try_from(value.len()).map_err(|_| tr("Field is too long", "字段过长"))?;
         // SQLITE_TRANSIENT requests a private SQLite copy before this call returns.
         self.db.check(unsafe {
             (self.db.api.sqlite3_bind_text)(
@@ -265,7 +269,8 @@ impl Statement<'_> {
     }
 
     fn number(&self, index: c_int, value: u64) -> Result<()> {
-        let value = i64::try_from(value).map_err(|_| "字节计数超出范围")?;
+        let value =
+            i64::try_from(value).map_err(|_| tr("Byte count out of range", "字节计数超出范围"))?;
         self.db
             .check(unsafe { (self.db.api.sqlite3_bind_int64)(self.stmt, index, value) })
     }
@@ -281,7 +286,7 @@ impl Statement<'_> {
     fn string(&self, column: c_int) -> Result<String> {
         let p = unsafe { (self.db.api.sqlite3_column_text)(self.stmt, column) };
         if p.is_null() {
-            return Err("读取历史记录失败".into());
+            return Err(tr("Could not read history", "读取历史记录失败").into());
         }
         // The borrowed buffer is copied before stepping or resetting the statement.
         let len = unsafe { (self.db.api.sqlite3_column_bytes)(self.stmt, column) };
@@ -450,6 +455,7 @@ impl Book {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub language: Language,
     pub split_profiles: bool,
     pub close_to_tray: bool,
     pub start_hidden: bool,
@@ -458,6 +464,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             split_profiles: false,
             close_to_tray: true,
             start_hidden: false,
@@ -473,6 +480,7 @@ impl Settings {
             .unwrap_or_default();
         let defaults = Self::default();
         Self {
+            language: Language::from_code(json["language"].as_str()),
             split_profiles: json["split_profiles"]
                 .as_bool()
                 .unwrap_or(defaults.split_profiles),
@@ -487,6 +495,7 @@ impl Settings {
 
     pub fn save(&self, dir: &Path) -> Result<()> {
         let data = json!({
+            "language": self.language.code(),
             "split_profiles": self.split_profiles,
             "close_to_tray": self.close_to_tray,
             "start_hidden": self.start_hidden,
@@ -510,7 +519,9 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn startup_command(path: &Path) -> Result<String> {
-    let executable = path.to_str().ok_or("程序路径无效")?;
+    let executable = path
+        .to_str()
+        .ok_or(tr("Invalid executable path", "程序路径无效"))?;
     let executable = executable.strip_prefix(r"\\?\").unwrap_or(executable);
     let executable = if let Some(share) = executable.strip_prefix(r"UNC\") {
         format!(r"\\{share}")
@@ -600,13 +611,17 @@ impl RunKey {
         }
         registry_status(status)?;
         if kind != REG_SZ || bytes % 2 != 0 {
-            return Err("已存在其他同名启动项，未作修改。".into());
+            return Err(tr(
+                "Another startup entry has the same name. No changes were made.",
+                "已存在其他同名启动项，未作修改。",
+            )
+            .into());
         }
         let value = &text[..bytes as usize / 2];
         let value = value.strip_suffix(&[0]).unwrap_or(value);
         String::from_utf16(value)
             .map(Some)
-            .map_err(|_| "无法读取启动项。".into())
+            .map_err(|_| tr("Could not read the startup entry.", "无法读取启动项。").into())
     }
 }
 
@@ -626,7 +641,11 @@ pub fn startup_enabled() -> bool {
 pub fn set_startup(enable: bool) -> Result<()> {
     let command = startup_command(&std::env::current_exe().map_err(|e| e.to_string())?)?;
     if enable && command.encode_utf16().count() > 260 {
-        return Err("启动命令过长，请将程序移至较短的路径。".into());
+        return Err(tr(
+            "The startup command is too long. Move the app to a shorter path.",
+            "启动命令过长，请将程序移至较短的路径。",
+        )
+        .into());
     }
     let Some(key) = RunKey::open(true, enable)? else {
         return Ok(());
@@ -636,7 +655,11 @@ pub fn set_startup(enable: bool) -> Result<()> {
         .as_ref()
         .is_some_and(|old| !owns_startup(old, &command))
     {
-        return Err("已存在其他同名启动项，未作修改。".into());
+        return Err(tr(
+            "Another startup entry has the same name. No changes were made.",
+            "已存在其他同名启动项，未作修改。",
+        )
+        .into());
     }
     if enable && existing.as_ref() != Some(&command) {
         let value = wide(&command);
@@ -905,6 +928,27 @@ mod tests {
         assert_eq!(Date(2025, 3, 1).range("近 7 天").0, "2025-02-23");
         assert_eq!(Date(2025, 1, 5).range("近 30 天").0, "2024-12-07");
         assert_eq!(Date(2024, 12, 31).range("本月").0, "2024-12-01");
+    }
+
+    #[test]
+    fn language_survives_restart_and_defaults_to_english_on_upgrade() {
+        let dir = TempDir::new("locale");
+        let path = dir.0.join("settings.json");
+        assert_eq!(Settings::load(&dir.0).language, Language::English);
+        for raw in [
+            r#"{"start_hidden":true}"#,
+            r#"{"start_hidden":true,"language":"unknown"}"#,
+        ] {
+            fs::write(&path, raw).unwrap();
+            let mut prefs = Settings::load(&dir.0);
+            assert_eq!(prefs.language, Language::English);
+            assert!(prefs.start_hidden);
+            for language in [Language::Chinese, Language::English] {
+                prefs.language = language;
+                prefs.save(&dir.0).unwrap();
+                assert_eq!(Settings::load(&dir.0), prefs);
+            }
+        }
     }
 
     #[test]

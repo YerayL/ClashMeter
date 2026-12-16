@@ -1,4 +1,5 @@
 //! Native shell notification icon and the single-instance handoff.
+use crate::i18n::tr;
 use std::{
     fs::File,
     io,
@@ -35,7 +36,10 @@ impl Instance {
 
 // Match the Python version's Local\ClashMeter-<first 24 SHA256 digits>.
 fn event_name(dir: &Path) -> Result<Vec<u16>, String> {
-    let path = dir.canonicalize().map_err(|e| e.to_string())?;
+    let path = dir.canonicalize().map_err(|e| {
+        let reason = tr("Could not resolve the data folder.", "无法定位数据目录。");
+        format!("{reason} {e}")
+    })?;
     let raw = path.to_string_lossy();
     let path = if let Some(tail) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{tail}")
@@ -47,7 +51,7 @@ fn event_name(dir: &Path) -> Result<Vec<u16>, String> {
     unsafe {
         let mut provider = null_mut();
         if BCryptOpenAlgorithmProvider(&mut provider, BCRYPT_SHA256_ALGORITHM, null(), 0) < 0 {
-            return Err("无法初始化 SHA-256".into());
+            return Err(tr("Could not initialize SHA-256.", "无法初始化 SHA-256。").into());
         }
         let result = BCryptHash(
             provider,
@@ -60,7 +64,11 @@ fn event_name(dir: &Path) -> Result<Vec<u16>, String> {
         );
         BCryptCloseAlgorithmProvider(provider, 0);
         if result < 0 {
-            return Err("无法创建窗口唤醒标识".into());
+            return Err(tr(
+                "Could not create the window activation ID.",
+                "无法创建窗口唤醒标识。",
+            )
+            .into());
         }
     }
     let suffix: String = hash[..12]
@@ -73,24 +81,41 @@ fn event_name(dir: &Path) -> Result<Vec<u16>, String> {
 }
 
 pub fn acquire(dir: &Path) -> Result<Option<Instance>, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        let reason = tr("Could not create the data folder.", "无法创建数据目录。");
+        format!("{reason} {e}")
+    })?;
     let file = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(dir.join("traffic.lock"))
-        .map_err(|e| format!("无法打开锁文件：{e}"))?;
+        .map_err(|e| {
+            let reason = tr("Could not open the lock file.", "无法打开锁文件。");
+            format!("{reason} {e}")
+        })?;
     let name = event_name(dir)?;
     // Both contenders open the same auto-reset event before taking the lock,
     // so a very fast second launch is not lost during window creation.
     let raw = unsafe { CreateEventW(null(), 0, 0, name.as_ptr()) };
     if raw.is_null() {
-        return Err(format!("无法创建唤醒事件：{}", io::Error::last_os_error()));
+        let err = io::Error::last_os_error();
+        let reason = tr(
+            "Could not create the window activation event.",
+            "无法创建唤醒事件。",
+        );
+        return Err(format!("{reason} {err}"));
     }
     let event = unsafe { OwnedHandle::from_raw_handle(raw) };
     // Python opens this file in append mode, then locks one byte at EOF.
-    let offset = file.metadata().map_err(|e| e.to_string())?.len();
+    let offset = file
+        .metadata()
+        .map_err(|e| {
+            let reason = tr("Could not read the lock file size.", "无法读取锁文件大小。");
+            format!("{reason} {e}")
+        })?
+        .len();
     if unsafe {
         LockFile(
             file.as_raw_handle(),
@@ -105,13 +130,16 @@ pub fn acquire(dir: &Path) -> Result<Option<Instance>, String> {
     }
     let err = io::Error::last_os_error();
     if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
-        return Err(format!("无法锁定数据目录：{err}"));
+        let reason = tr("Could not lock the data folder.", "无法锁定数据目录。");
+        return Err(format!("{reason} {err}"));
     }
     if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
-        return Err(format!(
-            "无法唤醒已运行的窗口：{}",
-            io::Error::last_os_error()
-        ));
+        let err = io::Error::last_os_error();
+        let reason = tr(
+            "Could not show the running ClashMeter window.",
+            "无法唤醒已运行的窗口。",
+        );
+        return Err(format!("{reason} {err}"));
     }
     Ok(None)
 }
@@ -267,10 +295,14 @@ pub fn dispatch_popup(hwnd: HWND, msg: u32) -> bool {
             PostMessageW(hwnd, COMMAND, 1, 0);
             return true;
         }
-        AppendMenuW(menu, MF_STRING, 1, w!("显示窗口"));
-        AppendMenuW(menu, MF_STRING, 2, w!("设置"));
+        let item = |id, label: &str| {
+            let text: Vec<u16> = label.encode_utf16().chain([0]).collect();
+            AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+        };
+        item(1, tr("Show window", "显示窗口"));
+        item(2, tr("Settings", "设置"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, 3, w!("退出"));
+        item(3, tr("Exit", "退出"));
         let mut point = POINT { x: 0, y: 0 };
         GetCursorPos(&mut point);
         SetForegroundWindow(hwnd);

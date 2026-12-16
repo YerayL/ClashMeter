@@ -1,4 +1,5 @@
 //! Optional, local device names keyed by canonical IP address.
+use crate::i18n::tr;
 use std::{
     collections::BTreeMap,
     fs,
@@ -7,15 +8,12 @@ use std::{
     path::Path,
     ptr::null,
 };
-use windows_sys::{
-    core::w,
-    Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
-        UI::{
-            Controls::{EM_SETLIMITTEXT, EM_SETSEL},
-            WindowsAndMessaging::*,
-        },
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Controls::{EM_SETLIMITTEXT, EM_SETSEL},
+        WindowsAndMessaging::*,
     },
 };
 
@@ -23,6 +21,19 @@ pub type Aliases = BTreeMap<String, String>;
 const FILE: &str = "devices.json";
 const MAX_CHARS: usize = 32;
 const INPUT: i32 = 101;
+
+fn title() -> &'static str {
+    tr("Device label", "设备备注")
+}
+
+fn invalid_ip() -> &'static str {
+    tr("Invalid device IP address.", "设备 IP 地址无效。")
+}
+
+fn save_error(e: io::Error) -> String {
+    let reason = tr("Could not save device labels.", "无法保存设备备注。");
+    format!("{reason} {e}")
+}
 
 fn address(value: &str) -> Option<String> {
     Some(
@@ -37,11 +48,17 @@ fn address(value: &str) -> Option<String> {
 
 fn note(value: &str) -> Result<&str, String> {
     if value.chars().any(char::is_control) {
-        return Err("备注不能包含换行或控制字符。".into());
+        return Err(tr(
+            "Remove line breaks and control characters from the label.",
+            "备注不能包含换行或控制字符。",
+        )
+        .into());
     }
     let text = value.trim();
     if text.chars().count() > MAX_CHARS {
-        return Err(format!("请将备注缩短至 {MAX_CHARS} 个字符以内。"));
+        let prefix = tr("Use up to", "备注最多可含");
+        let suffix = tr("characters.", "个字符。");
+        return Err(format!("{prefix} {MAX_CHARS} {suffix}"));
     }
     Ok(text)
 }
@@ -68,25 +85,25 @@ pub fn load(dir: &Path) -> Aliases {
 pub fn save(dir: &Path, aliases: &Aliases) -> Result<(), String> {
     let mut data = Aliases::new();
     for (ip, value) in aliases {
-        let key = address(ip).ok_or("设备 IP 地址无效。")?;
+        let key = address(ip).ok_or_else(invalid_ip)?;
         let name = note(value)?;
         if !name.is_empty() {
             data.insert(key, name.to_owned());
         }
     }
-    let json = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&data).map_err(|e| save_error(e.into()))?;
     // A sibling file keeps the final replacement on the same volume. Never
     // truncate the current copy if creating, writing or flushing the new one fails.
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir).map_err(save_error)?;
     let tmp = dir.join(format!("devices.{}.tmp", std::process::id()));
-    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let mut file = fs::File::create_new(&tmp).map_err(save_error)?;
     let result = writeln!(file, "{json}").and_then(|_| file.sync_all());
     drop(file);
     let result = result.and_then(|_| fs::rename(&tmp, dir.join(FILE)));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    result.map_err(|e| e.to_string())
+    result.map_err(save_error)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -113,9 +130,9 @@ fn template(ip: &str, existing: &str) -> Vec<u32> {
         0,
         0,
     ];
-    data.extend(wide("设备备注"));
+    data.extend(wide(title()));
     data.push(9);
-    data.extend(wide("Microsoft YaHei UI"));
+    data.extend(wide(tr("Segoe UI", "Microsoft YaHei UI")));
     let mut item = |id: i32, class: u16, rect: [u16; 4], styles: u32, text: &str| {
         if data.len() % 2 != 0 {
             data.push(0);
@@ -128,7 +145,8 @@ fn template(ip: &str, existing: &str) -> Vec<u32> {
         data.push(0);
     };
     // Predefined Win32 dialog class atoms: STATIC, EDIT and BUTTON.
-    item(-1, 0x82, [12, 11, 234, 14], 0, &format!("设备 IP   {ip}"));
+    let label = tr("Device IP", "设备 IP");
+    item(-1, 0x82, [12, 11, 234, 14], 0, &format!("{label}   {ip}"));
     item(
         INPUT,
         0x81,
@@ -136,15 +154,27 @@ fn template(ip: &str, existing: &str) -> Vec<u32> {
         WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         existing,
     );
-    item(-1, 0x82, [12, 55, 234, 14], 0, "留空可清除备注");
+    item(
+        -1,
+        0x82,
+        [12, 55, 234, 14],
+        0,
+        tr("Leave blank to remove the label.", "留空可清除备注"),
+    );
     item(
         IDOK,
         0x80,
         [124, 80, 58, 20],
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        "确定",
+        tr("OK", "确定"),
     );
-    item(IDCANCEL, 0x80, [188, 80, 58, 20], WS_TABSTOP, "取消");
+    item(
+        IDCANCEL,
+        0x80,
+        [188, 80, 58, 20],
+        WS_TABSTOP,
+        tr("Cancel", "取消"),
+    );
     data.push(0);
     data.chunks_exact(2)
         .map(|p| u32::from(p[0]) | (u32::from(p[1]) << 16))
@@ -163,7 +193,13 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             let mut text = [0u16; MAX_CHARS * 2 + 1];
             let n = GetDlgItemTextW(hwnd, INPUT, text.as_mut_ptr(), text.len() as i32);
             let value = String::from_utf16(&text[..n as usize])
-                .map_err(|_| "备注中包含无效字符。".to_string())
+                .map_err(|_| {
+                    tr(
+                        "The label contains invalid characters.",
+                        "备注中包含无效字符。",
+                    )
+                    .to_string()
+                })
                 .and_then(|s| note(&s).map(str::to_owned));
             match value {
                 Ok(name) => {
@@ -177,7 +213,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     MessageBoxW(
                         hwnd,
                         wide(&message).as_ptr(),
-                        w!("设备备注"),
+                        wide(title()).as_ptr(),
                         MB_OK | MB_ICONWARNING,
                     );
                 }
@@ -195,7 +231,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 }
 
 pub fn edit(hwnd: HWND, ip: &str, existing: &str) -> Result<Option<String>, String> {
-    let ip = address(ip).ok_or("设备 IP 地址无效。")?;
+    let ip = address(ip).ok_or_else(invalid_ip)?;
     let data = template(&ip, note(existing)?);
     let mut output: Option<String> = None;
     // The call is modal. The buffer and output pointer stay live on this thread
@@ -210,7 +246,12 @@ pub fn edit(hwnd: HWND, ip: &str, existing: &str) -> Result<Option<String>, Stri
         )
     };
     if status <= 0 {
-        return Err(format!("无法打开备注窗口：{}", io::Error::last_os_error()));
+        let err = io::Error::last_os_error();
+        let reason = tr(
+            "Could not open the device label editor.",
+            "无法打开备注窗口。",
+        );
+        return Err(format!("{reason} {err}"));
     }
     Ok(output)
 }
@@ -218,6 +259,16 @@ pub fn edit(hwnd: HWND, ip: &str, existing: &str) -> Result<Option<String>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_and_input_errors_follow_the_active_language() {
+        assert_eq!(title(), "Device label");
+        let too_long = "x".repeat(MAX_CHARS + 1);
+        assert_eq!(note(&too_long).unwrap_err(), "Use up to 32 characters.");
+        let _lang = crate::i18n::test_language(crate::i18n::Language::Chinese);
+        assert_eq!(title(), "设备备注");
+        assert_eq!(note(&too_long).unwrap_err(), "备注最多可含 32 个字符。");
+    }
 
     #[test]
     fn notes_and_ip_keys() {

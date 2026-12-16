@@ -21,11 +21,12 @@
 
 ## 快速上手
 
-程序界面目前使用**简体中文**。
-
 1. 在 Windows x64 上启动 Clash Verge Rev。ClashMeter 自动读取本机 Mihomo 的 HTTP 控制接口配置。
 2. 将 [ClashMeter.exe](https://github.com/YerayL/ClashMeter/releases/latest/download/ClashMeter.exe) 放在常用目录，双击运行。无需安装，也无需单独安装 Rust 或 Python。
-3. 选「代理估算」，再选「软件」「设备」或「服务」。点选左侧一行，右侧会显示各个目标域名或 IP 的上传量、下载量和占比。
+3. 首次启动默认显示英文。选择 **Settings → Language → 简体中文** 切换到中文界面。
+4. 选「代理」，再选「软件」「设备」或「服务」。点选左侧一行，右侧会显示各个目标域名或 IP 的上传量、下载量和占比。
+
+在中文界面中，打开「设置 → 语言」即可切换语言。两个选项始终显示为「English」和「简体中文」。选择后立即生效，下次启动时沿用。
 
 **升级**时，右键点击托盘图标，选「退出」，再用新版替换原位置的 EXE。历史记录、设备备注、设置和自定义规则都保留在用户数据目录中。
 
@@ -34,7 +35,7 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>软件 · Chrome 里的 Gemini 用了多少？</b><br><br><a href="assets/dashboard.png"><img src="assets/dashboard.png" alt="展开 Chrome，选中 Gemini 的独立目录"></a><br>如果 Gemini 使用独立的 Chrome 数据目录，展开 Chrome 即可选中 Gemini。点击 Chrome 父项可查看整个浏览器的合计。</td>
-    <td width="50%" valign="top"><b>设备 · 哪台手机在用代理？</b><br><br><a href="assets/devices.png"><img src="assets/devices.png" alt="通过来源 IP 和设备备注识别手机"></a><br>展开「其他设备」，按来源 IP 查看每台设备的用量。选中 IP 后按 <kbd>F2</kbd> 添加备注，留空保存即可清除。</td>
+    <td width="50%" valign="top"><b>设备 · 哪台手机在用代理？</b><br><br><a href="assets/devices.png"><img src="assets/devices.png" alt="通过来源 IP 和设备备注识别手机"></a><br>展开「其他设备」，按来源 IP 查看每台设备的用量。选中 IP 后点击「备注」或按 <kbd>F2</kbd> 添加备注，留空保存即可清除。</td>
   </tr>
 </table>
 
@@ -67,7 +68,7 @@ files.example.org = 文件同步
 | 看历史 | 在右上角选择今天、近 7 天、近 30 天、本月、有记录的日期或全部记录。 |
 | 排序 | 点击右侧表头，按域名或 IP、上传、下载、合计或占比排序。 |
 | 分开显示浏览器目录 | 默认合并。打开「设置 → 分开显示浏览器独立目录」，各目录会与其他软件并列显示。 |
-| 后台统计 | 默认点击 × 隐藏到托盘。点击托盘图标或再次运行即可打开，右键选择「退出」会保存并停止统计。 |
+| 后台统计 | 「设置 → 关闭窗口时隐藏到托盘」默认开启。点击 × 即可隐藏窗口，点击托盘图标或再次运行即可打开。右键点击托盘图标，选择「退出」会保存并停止统计。 |
 | 登录后自动统计 | 在设置中勾选「开机自启」。如果希望启动后直接进入托盘，再勾选「启动时隐藏到托盘」。两项默认关闭。也可单次运行 `ClashMeter.exe --background`。 |
 
 ## 常见问题
@@ -84,7 +85,7 @@ files.example.org = 文件同步
 <details>
 <summary><b>能和订阅服务商的扣费对上吗？</b></summary>
 
-ClashMeter 正常运行时约每 0.5 秒读取一次本机 [Mihomo 连接快照](https://wiki.metacubex.one/api/#connections)，按连接 ID 和开始时间计算增量，再按出口区分代理和直连。短连接和断开前的最后一段流量可能漏采。内核记录的新增流量超出已分配流量的部分会计入「其他与未分摊」。
+ClashMeter 正常运行时约每 0.5 秒读取一次本机 [Mihomo 连接快照](https://wiki.metacubex.one/api/#connections)，按连接 ID 和开始时间计算增量，再按出口区分代理和直连。短连接和断开前的最后一段流量可能漏采。内核记录的新增流量超出已分配流量的部分会计入「其他」，在「服务」视图中显示为「其它」。
 
 读取失败后，程序会在约 3 秒后重试。读取失败、采样间隔超过 8 秒或内核计数回退后，程序会以新的采样值为起点继续统计。
 
@@ -127,7 +128,7 @@ ClashMeter 正常运行时约每 0.5 秒读取一次本机 [Mihomo 连接快照]
 | `traffic.sqlite3` | 按日汇总各软件、来源、目标域名或 IP、出口类别的上下行字节数。本机记为 `local`，其他设备按来源 IP 记录。可识别的浏览器目录保存末级目录名或别名及路径短摘要。 |
 | `devices.json` | IP 与设备备注 |
 | `services.json` | 自定义域名规则 |
-| `settings.json` | 浏览器分组、关闭到托盘和启动隐藏选项 |
+| `settings.json` | 界面语言、浏览器分组、关闭到托盘和启动隐藏选项 |
 
 程序使用本机 TCP 端点补全进程名，并读取相关浏览器的启动参数来识别目录。不会在历史记录中保存完整命令行、完整路径、控制密钥或请求正文。请勿公开上传数据目录。退出后移走数据库可重置历史。
 

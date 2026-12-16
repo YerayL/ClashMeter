@@ -22,8 +22,12 @@ pub const STEP: i32 = 36;
 pub const PANELS: [Panel; 3] = [Panel::Software, Panel::Devices, Panel::Services];
 
 pub fn tab(i: usize) -> std::ops::Range<i32> {
-    let x = 18 + i as i32 * 78;
-    x..x + 76
+    let edges = if Language::current() == Language::English {
+        [18, 99, 201, 306]
+    } else {
+        [18, 96, 174, 252]
+    };
+    edges[i]..edges[i + 1] - 2
 }
 
 pub unsafe fn caption(hwnd: HWND) {
@@ -128,8 +132,35 @@ impl Layout {
             e,
         ]
     }
+    pub fn settings(&self) -> std::ops::Range<i32> {
+        let width = if Language::current() == Language::English {
+            96
+        } else {
+            72
+        };
+        self.w - 18 - width..self.w - 18
+    }
+    pub fn dates(&self) -> std::ops::Range<i32> {
+        let width = if Language::current() == Language::English {
+            160
+        } else {
+            132
+        };
+        let right = self.settings().start - 10;
+        right - width..right
+    }
+    pub fn action(&self) -> std::ops::Range<i32> {
+        let right = self.mid
+            - if Language::current() == Language::English {
+                102
+            } else {
+                88
+            };
+        right - 55..right
+    }
     pub fn edit(&self) -> (i32, i32) {
-        (self.w - 477, self.w - 242)
+        let r = self.dates().start - 10;
+        ((r - 235).max(tab(2).end + 126), r)
     }
 }
 
@@ -164,6 +195,8 @@ impl Fonts {
                     0,
                     if b == 0 {
                         w!("Segoe MDL2 Assets")
+                    } else if Language::current() == Language::English {
+                        w!("Segoe UI")
                     } else {
                         w!("Microsoft YaHei UI")
                     },
@@ -272,9 +305,9 @@ impl Canvas<'_> {
         self.fill(0, 0, w + 1, m.h + 1, BG);
         let panel = a.view.panel;
         for (i, (glyph, name)) in [
-            ("\u{e71d}", "软件"),
-            ("\u{e772}", "设备"),
-            ("\u{e774}", "服务"),
+            ("\u{e71d}", tr("Apps", "软件")),
+            ("\u{e772}", tr("Devices", "设备")),
+            ("\u{e774}", tr("Services", "服务")),
         ]
         .iter()
         .enumerate()
@@ -284,7 +317,8 @@ impl Canvas<'_> {
             let active = panel == PANELS[i];
             if active {
                 self.round(l, 16, r, 51, PAPER, BORDER, 6);
-                self.round(l + 26, 48, r - 26, 51, ACCENT, ACCENT, 2);
+                let center = (l + r) / 2;
+                self.round(center - 12, 48, center + 12, 51, ACCENT, ACCENT, 2);
             } else if a.hover == Some(Hover::Tab(i)) {
                 self.round(l, 16, r, 51, SURFACE, SURFACE, 6);
             }
@@ -310,20 +344,16 @@ impl Canvas<'_> {
             );
         }
         let (x1, x2) = m.edit();
-        let status = if a.error.is_empty() {
-            &a.status
-        } else {
-            &a.error
-        };
-        let color = if a.error.is_empty() && a.connected {
+        let color = if a.error.is_none() && matches!(a.status, Some(Ok(_))) {
             OK
         } else {
             WARN
         };
-        self.round(267, 30, 274, 37, color, color, 4);
+        let dot = tab(2).end + 17;
+        self.round(dot, 30, dot + 7, 37, color, color, 4);
         self.text(
-            status,
-            281,
+            &a.status_label(),
+            dot + 14,
             x1 - 5,
             11,
             45,
@@ -336,15 +366,45 @@ impl Canvas<'_> {
         if !a.view.search.is_empty() {
             self.text("×", x2 - 28, x2 - 3, 16, 35, 2, MUTED, DT_CENTER);
         }
-        self.round(w - 232, 16, w - 100, 51, PAPER, BORDER, 6);
-        self.text(&a.period, w - 218, w - 125, 16, 35, 0, TEXT, L);
-        self.arrow(w - 116, 33, true, MUTED);
-        self.round(w - 90, 16, w - 18, 51, SURFACE, BORDER, 6);
-        self.text("\u{e713}", w - 83, w - 61, 16, 35, 3, TEXT, DT_CENTER);
-        self.text("设置", w - 55, w - 21, 16, 35, 0, TEXT, L);
+        let dates = m.dates();
+        self.round(dates.start, 16, dates.end, 51, PAPER, BORDER, 6);
+        self.text(
+            report::period_label(&a.period),
+            dates.start + 14,
+            dates.end - 25,
+            16,
+            35,
+            0,
+            TEXT,
+            L,
+        );
+        self.arrow(dates.end - 16, 33, true, MUTED);
+        let settings = m.settings();
+        self.round(settings.start, 16, settings.end, 51, SURFACE, BORDER, 6);
+        self.text(
+            "\u{e713}",
+            settings.start + 7,
+            settings.start + 29,
+            16,
+            35,
+            3,
+            TEXT,
+            DT_CENTER,
+        );
+        self.text(
+            tr("Settings", "设置"),
+            settings.start + 35,
+            settings.end - 3,
+            16,
+            35,
+            0,
+            TEXT,
+            L,
+        );
 
         self.round(18, 65, w - 18, 157, SURFACE, BORDER, 8);
-        for (i, label) in ROUTES.iter().enumerate() {
+        for i in 0..ROUTES.len() {
+            let label = report::route_label(i);
             let (l, r) = m.card(i);
             let [up, down] = report.sums[i];
             let on = a.view.route == i;
@@ -393,34 +453,48 @@ impl Canvas<'_> {
             self.fill(l + 1, 218, r - 1, LIST, HEAD);
         }
         let services = panel == Panel::Services;
+        let action = m.action();
         if services {
-            self.round(28, 179, mid - 145, 209, SURFACE, BORDER, 5);
-            self.text(&report.device_label, 39, mid - 172, 179, 30, 0, TEXT, L);
-            self.arrow(mid - 161, 194, true, MUTED);
+            self.round(28, 179, action.start - 2, 209, SURFACE, BORDER, 5);
+            self.text(
+                &report.device_label,
+                39,
+                action.start - 29,
+                179,
+                30,
+                0,
+                TEXT,
+                L,
+            );
+            self.arrow(action.start - 18, 194, true, MUTED);
         } else {
             let title = if panel == Panel::Devices {
-                "设备用量"
+                tr("Device usage", "设备用量")
             } else {
-                "软件用量"
+                tr("App usage", "软件用量")
             };
-            self.text(title, 34, mid - 145, TOP, 48, 2, TEXT, L);
+            self.text(title, 34, action.start - 2, TOP, 48, 2, TEXT, L);
         }
         if services || a.selected_ip().is_some() {
             self.text(
-                if services { "规则" } else { "备注" },
-                mid - 143,
-                mid - 88,
+                if services {
+                    tr("Rules", "规则")
+                } else {
+                    tr("Label", "备注")
+                },
+                action.start,
+                action.end,
                 TOP,
                 48,
                 0,
                 ACCENT,
                 DT_CENTER,
             );
-            self.fill(mid - 88, 187, mid - 87, 201, BORDER);
+            self.fill(action.end, 187, action.end + 1, 201, BORDER);
         }
         self.text(
             panel.all(),
-            mid - 85,
+            action.end + 3,
             mid - 22,
             TOP,
             48,
@@ -433,13 +507,19 @@ impl Canvas<'_> {
             R,
         );
         let [u, d] = report.selected_sum;
-        let summary = format!("↑ {}    ↓ {}    合计 {}", human(u), human(d), human(u + d));
+        let summary = format!(
+            "↑ {}    ↓ {}    {} {}",
+            human(u),
+            human(d),
+            tr("Total", "合计"),
+            human(u + d)
+        );
         let room = if w < 1020 { 250 } else { 300 };
         self.text(
             if a.view.selected.is_some() {
                 &report.selected_name
             } else {
-                "域名明细"
+                tr("Destinations", "域名明细")
             },
             mid + 21,
             w - 34 - room,
@@ -460,9 +540,9 @@ impl Canvas<'_> {
             R,
         );
         let title = match panel {
-            Panel::Devices => "设备 / IP",
-            Panel::Software => "软件名称",
-            Panel::Services => "服务名称",
+            Panel::Devices => tr("Device / IP", "设备 / IP"),
+            Panel::Software => tr("App", "软件名称"),
+            Panel::Services => tr("Service", "服务名称"),
         };
         self.text(
             &format!("{title}  ·  {}", report.count),
@@ -474,12 +554,36 @@ impl Canvas<'_> {
             MUTED,
             L,
         );
-        self.text("合计 ↓", mid - 167, mid - 88, 218, 32, 5, MUTED, R);
-        self.text("占比", mid - 84, mid - 22, 218, 32, 5, MUTED, R);
+        self.text(
+            tr("Total ↓", "合计 ↓"),
+            mid - 167,
+            mid - 88,
+            218,
+            32,
+            5,
+            MUTED,
+            R,
+        );
+        self.text(
+            tr("Share", "占比"),
+            mid - 84,
+            mid - 22,
+            218,
+            32,
+            5,
+            MUTED,
+            R,
+        );
         let columns = m.columns();
-        for (i, head) in ["域名或 IP", "上传", "下载", "合计", "占比"]
-            .iter()
-            .enumerate()
+        for (i, head) in [
+            tr("Domain or IP", "域名或 IP"),
+            tr("Upload", "上传"),
+            tr("Download", "下载"),
+            tr("Total", "合计"),
+            tr("Share", "占比"),
+        ]
+        .iter()
+        .enumerate()
         {
             let order = if a.view.sort == i {
                 if a.view.asc {
@@ -620,9 +724,9 @@ impl Canvas<'_> {
         self.scroll(w - 18, m, a.offset[1], report.hosts.len());
         if report.apps.is_empty() {
             let msg = if a.view.search.is_empty() {
-                "暂无数据"
+                tr("No data yet", "暂无数据")
             } else {
-                "没有匹配项"
+                tr("No matches", "没有匹配项")
             };
             self.text(msg, 20, mid - 7, LIST + 20, 35, 0, MUTED, DT_CENTER);
         }

@@ -1,7 +1,8 @@
 use crate::{
     aliases::Aliases,
-    profiles::{browser_exe, display_label},
-    services::Rules,
+    i18n::{tr, Language},
+    profiles::{browser_exe, display_label, is_browser},
+    services::{service_label, Rules},
     Rows,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -20,9 +21,9 @@ pub enum Panel {
 impl Panel {
     pub fn all(self) -> &'static str {
         match self {
-            Self::Software => "全部软件",
-            Self::Devices => "全部设备",
-            Self::Services => "全部服务",
+            Self::Software => tr("All apps", "全部软件"),
+            Self::Devices => tr("All devices", "全部设备"),
+            Self::Services => tr("All services", "全部服务"),
         }
     }
 }
@@ -36,19 +37,56 @@ pub fn remote_ip(key: &Key) -> Option<&str> {
     (key.0 == REMOTE).then_some(key.1.as_deref()).flatten()
 }
 
-fn source_name<'a>(id: &'a str, aliases: &'a Aliases) -> &'a str {
-    match id {
-        "local" => "本机",
-        "unknown" => "来源未知",
-        "unassigned" => "未分摊",
-        "" => "历史未区分",
-        REMOTE => "其他设备",
-        ip => aliases.get(ip).map(String::as_str).unwrap_or(ip),
+fn source_name<'a>(id: &'a str, aliases: &'a Aliases, lang: Language) -> &'a str {
+    match (id, lang) {
+        ("local", Language::English) => "This PC",
+        ("local", Language::Chinese) => "本机",
+        ("unknown", Language::English) => "Unknown source",
+        ("unknown", Language::Chinese) => "来源未知",
+        ("unassigned", Language::English) => "Unattributed",
+        ("unassigned", Language::Chinese) => "未分摊",
+        ("", Language::English) => "Legacy records",
+        ("", Language::Chinese) => "历史未区分",
+        (REMOTE, Language::English) => "Other devices",
+        (REMOTE, Language::Chinese) => "其他设备",
+        (ip, _) => aliases.get(ip).map(String::as_str).unwrap_or(ip),
+    }
+}
+
+// Database markers stay in the original language. Translate only those known
+// markers, leaving user aliases, executable names and actual hosts untouched.
+fn marker(key: &str, lang: Language) -> &str {
+    match (key, lang) {
+        ("未识别", Language::English) => "Unidentified",
+        ("未分摊", Language::English) => "Unattributed",
+        ("域名未知", Language::English) => "Unknown domain",
+        ("短连接或断开前的流量等", Language::English) => "Short or closed connections",
+        _ => key,
+    }
+}
+
+fn service_filter_name<'a>(id: &'a str, aliases: &'a Aliases, lang: Language) -> &'a str {
+    if id == "unassigned" {
+        service_name(GAP, lang)
+    } else {
+        source_name(id, aliases, lang)
+    }
+}
+
+fn service_name(key: &str, lang: Language) -> &str {
+    match (key, lang) {
+        (GAP, Language::English) => "Other",
+        (GAP, Language::Chinese) => "其它",
+        ("Other", Language::English) => "Other (custom)",
+        ("其它", Language::Chinese) => "其它（自定义）",
+        ("Unclassified", Language::English) => "Unclassified (custom)",
+        ("未分类", Language::Chinese) => "未分类（自定义）",
+        _ => service_label(key, lang),
     }
 }
 
 pub type Bytes = [u64; 2];
-pub const ROUTES: [&str; 4] = ["代理估算", "直连", "其他与未分摊", "全部流量"];
+pub const ROUTES: [&str; 4] = ["代理", "直连", "其他", "全部流量"];
 pub const PERIODS: [&str; 7] = [
     "本次统计",
     "当前连接",
@@ -58,6 +96,29 @@ pub const PERIODS: [&str; 7] = [
     "本月",
     "全部记录",
 ];
+
+pub fn period_label(period: &str) -> &str {
+    match period {
+        "本次统计" => tr("This session", "本次统计"),
+        "当前连接" => tr("Active connections", "当前连接"),
+        "今天" => tr("Today", "今天"),
+        "近 7 天" => tr("Last 7 days", "近 7 天"),
+        "近 30 天" => tr("Last 30 days", "近 30 天"),
+        "本月" => tr("This month", "本月"),
+        "全部记录" => tr("All records", "全部记录"),
+        _ => period,
+    }
+}
+
+pub fn route_label(index: usize) -> &'static str {
+    match index {
+        0 => tr("Proxy", ROUTES[0]),
+        1 => tr("Direct", ROUTES[1]),
+        2 => tr("Other", ROUTES[2]),
+        3 => tr("All traffic", ROUTES[3]),
+        _ => "",
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key(pub String, pub Option<String>);
@@ -171,6 +232,7 @@ impl View {
     }
 
     fn device_menu<'a>(&'a self, mut ids: BTreeSet<&'a str>, report: &mut Report) {
+        let lang = Language::current();
         report
             .device_choices
             .push((None, Panel::Devices.all().into()));
@@ -178,13 +240,16 @@ impl View {
             None => Panel::Devices.all().into(),
             Some(id) => {
                 ids.insert(id); // Keep a filter visible even in a period with no matches.
-                source_name(id, &self.aliases).to_owned()
+                service_filter_name(id, &self.aliases, lang).to_owned()
             }
         };
         let mut append = |id: &str| {
-            let name = source_name(id, &self.aliases);
+            let name = service_filter_name(id, &self.aliases, lang);
             let label = if is_remote(id) && name != id {
-                format!("{name}（{id}）")
+                match lang {
+                    Language::English => format!("{name} ({id})"),
+                    Language::Chinese => format!("{name}（{id}）"),
+                }
             } else {
                 name.to_owned()
             };
@@ -219,6 +284,7 @@ impl View {
         self.selected = Some(row.key.clone());
     }
     pub fn report(&mut self, rows: &Rows) -> Report {
+        let lang = Language::current();
         let mut result = Report::default();
         // Store each matched connection exactly once, including when a parent is expanded.
         let mut parents: BTreeMap<&str, Bytes> = BTreeMap::new();
@@ -272,7 +338,7 @@ impl View {
                 // shared host only once per report. Never persist inferred names.
                 *services
                     .entry(host)
-                    .or_insert_with(|| self.rules.classify(host))
+                    .or_insert_with(|| self.rules.service_key(host))
             } else {
                 ""
             };
@@ -284,18 +350,29 @@ impl View {
                 Panel::Software if self.split => (app.as_str(), app.as_str()),
                 Panel::Software => (browser_exe(app), app.as_str()),
             };
-            if !q.is_empty()
-                && !app.to_lowercase().contains(&q)
-                && !root.to_lowercase().contains(&q)
-                && !(self.panel != Panel::Services && service.to_lowercase().contains(&q))
-                && !host.to_lowercase().contains(&q)
-                && !device.to_lowercase().contains(&q)
-                && !source_name(device, &self.aliases)
-                    .to_lowercase()
-                    .contains(&q)
-                && !(remote && "其他设备".contains(&q))
-            {
-                continue;
+            if !q.is_empty() {
+                // Keep the current filter valid after switching UI languages.
+                let contains = |text: &str| text.to_lowercase().contains(&q);
+                let localized = |language| {
+                    contains(service_name(service, language))
+                        || contains(source_name(device, &self.aliases, language))
+                        || (remote && contains(source_name(REMOTE, &self.aliases, language)))
+                };
+                if !contains(app)
+                    && !contains(root)
+                    && !contains(host)
+                    && !contains(device)
+                    && !contains(marker(app, Language::English))
+                    && !contains(marker(host, Language::English))
+                    && !localized(Language::English)
+                    && !localized(Language::Chinese)
+                    && !(self.panel == Panel::Software
+                        && !self.split
+                        && is_browser(app)
+                        && (contains("Default and shared") || contains("默认及未区分")))
+                {
+                    continue;
+                }
             }
             if self.panel == Panel::Software {
                 names.entry(display_label(app)).or_default().insert(app);
@@ -313,20 +390,16 @@ impl View {
         }
         let label = |a: &str| -> String {
             if self.panel == Panel::Services {
-                return match a {
-                    GAP => "未分摊".to_owned(),
-                    "未分摊" => "未分摊（自定义）".to_owned(),
-                    _ => a.to_owned(),
-                };
+                return service_name(a, lang).to_owned();
             }
             if self.panel == Panel::Devices || a == REMOTE {
-                return source_name(a, &self.aliases).to_owned();
+                return source_name(a, &self.aliases, lang).to_owned();
             }
             let short = display_label(a);
             if names.get(short).is_some_and(|s| s.len() > 1) {
                 a.to_owned()
             } else {
-                browser(short).to_owned()
+                marker(browser(short), lang).to_owned()
             }
         };
         let mut roots: Vec<_> = parents.into_iter().collect();
@@ -360,7 +433,7 @@ impl View {
                     let name = if self.panel == Panel::Devices {
                         label(app)
                     } else if app == a {
-                        "默认及未区分".to_owned()
+                        tr("Default and shared", "默认及未区分").to_owned()
                     } else {
                         let long = label(app);
                         let brand = browser(a);
@@ -396,7 +469,7 @@ impl View {
                     continue;
                 }
             }
-            add(hosts.entry(host.clone()).or_default(), v);
+            add(hosts.entry(marker(host, lang).to_owned()).or_default(), v);
             add(&mut result.selected_sum, v);
         }
         result.hosts = hosts.into_iter().collect();
@@ -420,6 +493,205 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn route_and_period_labels_leave_date_keys_unchanged() {
+        assert_eq!(Panel::Software.all(), "All apps");
+        assert_eq!(Panel::Devices.all(), "All devices");
+        assert_eq!(Panel::Services.all(), "All services");
+        assert_eq!(period_label(PERIODS[1]), "Active connections");
+        assert_eq!(period_label("2026-04-01"), "2026-04-01");
+        assert_eq!(
+            [0, 1, 2, 3].map(route_label),
+            ["Proxy", "Direct", "Other", "All traffic"]
+        );
+        let _lang = crate::i18n::test_language(Language::Chinese);
+        assert_eq!(
+            [0, 1, 2, 3].map(route_label),
+            ["代理", "直连", "其他", "全部流量"]
+        );
+        assert_eq!(PERIODS.map(period_label), PERIODS);
+    }
+
+    #[test]
+    fn switching_language_keeps_selected_services_filters_and_counts() {
+        let rows = Rows::from([
+            (
+                (
+                    "代理".into(),
+                    "未识别".into(),
+                    "api.bilibili.com".into(),
+                    "192.0.2.4".into(),
+                ),
+                [17, 400],
+            ),
+            (
+                (
+                    "直连".into(),
+                    "未识别".into(),
+                    "hdslb.com".into(),
+                    "192.0.2.4".into(),
+                ),
+                [3, 18],
+            ),
+            (
+                (
+                    "直连".into(),
+                    "未识别".into(),
+                    "hdslb.com".into(),
+                    "192.0.2.5".into(),
+                ),
+                [4, 30],
+            ),
+        ]);
+        let mut v = View {
+            panel: Panel::Services,
+            route: 3,
+            device_filter: Some("192.0.2.4".into()),
+            ..View::default()
+        };
+        v.aliases.insert("192.0.2.4".into(), "我的手机".into());
+        let english = v.report(&rows);
+        assert_eq!(english.device_label, "我的手机");
+        assert!(english
+            .device_choices
+            .iter()
+            .any(|(_, name)| name == "我的手机 (192.0.2.4)"));
+        assert_eq!(english.apps[0].name, "Bilibili");
+        v.select(&english.apps[0], false);
+        v.search = "哔哩哔哩".into();
+        let before = v.report(&rows);
+        assert_eq!(before.selected_sum, [20, 418]);
+        {
+            let _lang = crate::i18n::test_language(Language::Chinese);
+            v.search = "BILIBILI".into();
+            let after = v.report(&rows);
+            assert_eq!(after.selected_name, "哔哩哔哩");
+            assert_eq!(after.apps[0].key, english.apps[0].key);
+            assert_eq!(after.selected_sum, before.selected_sum);
+            assert_eq!(after.sums, english.sums);
+            assert!(after
+                .device_choices
+                .iter()
+                .any(|(_, name)| name == "我的手机（192.0.2.4）"));
+        }
+        assert_eq!(v.report(&rows).selected_name, "Bilibili");
+    }
+
+    #[test]
+    fn gap_and_custom_other_are_separate_in_both_languages() {
+        let rows = Rows::from([
+            (
+                (
+                    "未知".into(),
+                    "未分摊".into(),
+                    "短连接或断开前的流量等".into(),
+                    "unassigned".into(),
+                ),
+                [11, 7],
+            ),
+            (
+                (
+                    "未知".into(),
+                    "未识别".into(),
+                    "one.test".into(),
+                    "unknown".into(),
+                ),
+                [1, 1],
+            ),
+            (
+                (
+                    "未知".into(),
+                    "未识别".into(),
+                    "two.test".into(),
+                    "unknown".into(),
+                ),
+                [2, 1],
+            ),
+        ]);
+        let mut v = View {
+            panel: Panel::Services,
+            route: 2,
+            rules: Rules::parse("one.test=Other\ntwo.test=其它").unwrap(),
+            ..View::default()
+        };
+        let r = v.report(&rows);
+        assert_eq!(r.apps.len(), 3);
+        assert_eq!(r.apps[0].name, "Other");
+        assert_eq!(r.apps[1].name, "其它");
+        assert_eq!(r.apps[2].name, "Other (custom)");
+        v.select(&r.apps[0], false);
+        v.search = "其它".into();
+        let en = v.report(&rows);
+        assert_eq!(en.selected_sum, [11, 7]);
+        assert_eq!(en.hosts[0].0, "Short or closed connections");
+        let _lang = crate::i18n::test_language(Language::Chinese);
+        v.search = "Other".into();
+        let zh = v.report(&rows);
+        assert_eq!(zh.selected_name, "其它");
+        assert_eq!(zh.selected_sum, [11, 7]);
+        // A user name remains verbatim, so the English query only matches the
+        // English custom label and the translated gap.
+        assert_eq!(zh.apps.len(), 2);
+        v.search.clear();
+        assert!(v
+            .report(&rows)
+            .apps
+            .iter()
+            .any(|row| row.name == "其它（自定义）"));
+        assert_eq!(zh.hosts[0].0, "短连接或断开前的流量等");
+        v.switch(Panel::Devices);
+        assert!(v.report(&rows).apps.iter().any(|r| r.name == "未分摊"));
+    }
+
+    #[test]
+    fn localize_legacy_markers_without_changing_app_and_host_keys() {
+        let rows = Rows::from([
+            (
+                (
+                    "代理".into(),
+                    "未识别".into(),
+                    "域名未知".into(),
+                    "unknown".into(),
+                ),
+                [1, 2],
+            ),
+            (
+                (
+                    "代理".into(),
+                    "chrome.exe".into(),
+                    "example.com".into(),
+                    "".into(),
+                ),
+                [3, 4],
+            ),
+        ]);
+        let mut v = View::default();
+        for query in [
+            "域名未知",
+            "Unknown domain",
+            "Unidentified",
+            "来源未知",
+            "Unknown source",
+            "Unclassified",
+        ] {
+            v.search = query.into();
+            let r = v.report(&rows);
+            assert!(r
+                .apps
+                .iter()
+                .any(|line| line.name == "Unidentified" && line.key.0 == "未识别"));
+            assert!(r
+                .hosts
+                .iter()
+                .any(|(host, value)| host == "Unknown domain" && value == &[1, 2]));
+        }
+        v.switch(Panel::Devices);
+        v.search = "Legacy records".into();
+        assert_eq!(v.report(&rows).selected_sum, [3, 4]);
+        v.search = "历史未区分".into();
+        assert_eq!(v.report(&rows).apps[0].name, "Legacy records");
+    }
+
     fn data() -> Rows {
         [
             ("chrome.exe", "example.org", [10, 50]),
@@ -506,6 +778,7 @@ mod tests {
     }
     #[test]
     fn remote_total_is_not_a_third_device_or_local_app() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let rows = devices();
         let mut view = View::default();
         let apps = view.report(&rows);
@@ -548,6 +821,7 @@ mod tests {
     }
     #[test]
     fn identical_aliases_and_hosts_stay_separate_across_routes() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let mut v = View {
             panel: Panel::Devices,
             route: 3,
@@ -594,6 +868,7 @@ mod tests {
 
     #[test]
     fn services_group_across_routes_without_counting_gap_as_a_host_match() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let mut v = View {
             panel: Panel::Services,
             route: 3,
@@ -610,7 +885,7 @@ mod tests {
         assert_eq!(r.apps[0].name, "自建项目");
         assert_eq!(r.apps[0].value, [14, 68]);
         assert!(!r.apps[0].branch);
-        assert_eq!(r.apps[1].name, "未分摊");
+        assert_eq!(r.apps[1].name, "其它");
         assert_eq!(r.apps[1].value, [4, 0]);
         v.select(&r.apps[0], false);
         let selected = v.report(&rows);
@@ -624,6 +899,7 @@ mod tests {
 
     #[test]
     fn device_switch_keeps_client_or_remote_group_and_clears_selection() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let rows = devices();
         let mut v = View {
             panel: Panel::Devices,
@@ -658,7 +934,7 @@ mod tests {
                 (Some("192.0.2.11".into()), "手机（192.0.2.11）".into()),
                 (Some("".into()), "历史未区分".into()),
                 (Some("unknown".into()), "来源未知".into()),
-                (Some("unassigned".into()), "未分摊".into()),
+                (Some("unassigned".into()), "其它".into()),
             ]
         );
         v.switch(Panel::Software);
@@ -680,6 +956,7 @@ mod tests {
 
     #[test]
     fn local_selection_survives_missing_route_and_period() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let mut view = View {
             panel: Panel::Devices,
             route: 1,
@@ -720,12 +997,36 @@ mod tests {
     }
 
     #[test]
+    fn other_is_consistent_in_service_menu_selection_search_and_list() {
+        let mut v = View {
+            panel: Panel::Services,
+            device_filter: Some("unassigned".into()),
+            route: 2,
+            ..View::default()
+        };
+        for (lang, name) in [(Language::English, "Other"), (Language::Chinese, "其它")] {
+            let _guard = crate::i18n::test_language(lang);
+            v.search = name.into();
+            let r = v.report(&devices());
+            assert!(r
+                .device_choices
+                .contains(&(Some("unassigned".into()), name.into())));
+            assert_eq!(r.device_label, name);
+            assert_eq!(r.apps.len(), 1);
+            assert_eq!(r.apps[0].name, name);
+            assert_eq!(r.selected_sum, [4, 0]);
+            assert_eq!(v.report(&Rows::new()).device_label, name);
+        }
+    }
+
+    #[test]
     fn legacy_unknown_local_and_unassigned_filters_are_distinct() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         for (id, expected, name) in [
             ("", [1, 1], "未分类"),
             ("unknown", [2, 1], "未分类"),
             ("local", [1, 9], "未分类"),
-            ("unassigned", [4, 0], "未分摊"),
+            ("unassigned", [4, 0], "其它"),
         ] {
             let mut v = View {
                 panel: Panel::Devices,

@@ -28,9 +28,40 @@ type Owners = HashMap<Endpoint, String>;
 const UNKNOWN: &str = "未识别";
 const LOCAL: &str = "local";
 const UNKNOWN_DEVICE: &str = "unknown";
-const OFFLINE: &str = "等待 Clash 内核连接";
-const INVALID: &str = "Clash 返回的数据格式异常";
-const BAD_CONFIG: &str = "未找到 Clash 本机控制端口";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Offline,
+    Invalid,
+    NoPort,
+    NoConfig,
+    ReadConfig,
+    BadKey,
+    Http(u32),
+}
+
+impl Failure {
+    // Translate on the UI thread so a language change also updates an
+    // outstanding connection error before the next retry.
+    pub fn label(self) -> String {
+        use crate::i18n::tr;
+        match self {
+            Self::Offline => tr("Waiting for Clash", "等待 Clash 内核连接"),
+            Self::Invalid => tr("Invalid Clash response", "Clash 返回的数据格式异常"),
+            Self::NoPort => tr("Clash port not found", "未找到 Clash 本机控制端口"),
+            Self::NoConfig => tr("Clash Verge config not found", "未找到 Clash Verge 配置"),
+            Self::ReadConfig => tr(
+                "Cannot read Clash Verge config",
+                "无法读取 Clash Verge 配置",
+            ),
+            Self::BadKey => tr("Invalid Clash secret", "Clash 控制密钥格式异常"),
+            Self::Http(code) => {
+                return format!("{} HTTP {code}", tr("Controller returned", "控制接口返回"))
+            }
+        }
+        .into()
+    }
+}
 
 pub struct Sample {
     pub live: Rows,
@@ -52,7 +83,7 @@ impl Capture {
         Self::default()
     }
 
-    pub fn poll(&mut self) -> Result<Sample, String> {
+    pub fn poll(&mut self) -> Result<Sample, Failure> {
         if self
             .last
             .is_some_and(|t| t.elapsed() > Duration::from_secs(8))
@@ -69,19 +100,19 @@ impl Capture {
         result
     }
 
-    fn read(&mut self) -> Result<Sample, String> {
-        let root = std::env::var_os("APPDATA").ok_or(BAD_CONFIG)?;
+    fn read(&mut self) -> Result<Sample, Failure> {
+        let root = std::env::var_os("APPDATA").ok_or(Failure::NoPort)?;
         let path = PathBuf::from(root)
             .join("io.github.clash-verge-rev.clash-verge-rev")
             .join("clash-verge.yaml");
         let stamp = fs::metadata(&path)
             .and_then(|m| m.modified())
-            .map_err(|_| "未找到 Clash Verge 配置")?;
+            .map_err(|_| Failure::NoConfig)?;
         if self.client.as_ref().map(|c| c.stamp) != Some(stamp) {
-            let yaml = fs::read_to_string(path).map_err(|_| "无法读取 Clash Verge 配置")?;
+            let yaml = fs::read_to_string(path).map_err(|_| Failure::ReadConfig)?;
             self.client = Some(LocalClash::new(&yaml, stamp)?);
         }
-        let client = self.client.as_mut().ok_or(OFFLINE)?;
+        let client = self.client.as_mut().ok_or(Failure::Offline)?;
         client.refresh()?;
         let payload = client.get("/connections")?;
         self.engine.interfaces.update(&payload);
@@ -124,22 +155,22 @@ fn field(yaml: &str, key: &str) -> Option<String> {
     Some(raw[..end].trim().to_owned())
 }
 
-fn controller(yaml: &str) -> Result<(&'static str, u16, String), String> {
-    let address = field(yaml, "external-controller").ok_or(BAD_CONFIG)?;
-    let (host, port) = address.rsplit_once(':').ok_or(BAD_CONFIG)?;
+fn controller(yaml: &str) -> Result<(&'static str, u16, String), Failure> {
+    let address = field(yaml, "external-controller").ok_or(Failure::NoPort)?;
+    let (host, port) = address.rsplit_once(':').ok_or(Failure::NoPort)?;
     let host = match host {
         "127.0.0.1" | "localhost" | "0.0.0.0" => "127.0.0.1",
         "[::1]" | "[::]" => "[::1]",
-        _ => return Err(BAD_CONFIG.into()),
+        _ => return Err(Failure::NoPort),
     };
     let port = port
         .parse::<u16>()
         .ok()
         .filter(|v| *v > 0)
-        .ok_or(BAD_CONFIG)?;
+        .ok_or(Failure::NoPort)?;
     let secret = field(yaml, "secret").unwrap_or_default();
     if secret.chars().any(char::is_control) {
-        return Err("Clash 控制密钥格式异常".into());
+        return Err(Failure::BadKey);
     }
     Ok((host, port, secret))
 }
@@ -190,9 +221,9 @@ unsafe extern "system" {
 
 struct Http(Internet);
 impl Http {
-    fn new(raw: Internet) -> Result<Self, String> {
+    fn new(raw: Internet) -> Result<Self, Failure> {
         if raw.is_null() {
-            Err(OFFLINE.into())
+            Err(Failure::Offline)
         } else {
             Ok(Self(raw))
         }
@@ -221,7 +252,7 @@ struct LocalClash {
 }
 
 impl LocalClash {
-    fn new(yaml: &str, stamp: SystemTime) -> Result<Self, String> {
+    fn new(yaml: &str, stamp: SystemTime) -> Result<Self, Failure> {
         let (host, port, secret) = controller(yaml)?;
         let headers = if secret.is_empty() {
             vec![0]
@@ -232,7 +263,7 @@ impl LocalClash {
         let session =
             Http::new(unsafe { WinHttpOpen(wide("ClashMeter").as_ptr(), 1, null(), null(), 0) })?;
         if unsafe { WinHttpSetTimeouts(session.0, 2000, 2000, 2000, 2000) } == 0 {
-            return Err(OFFLINE.into());
+            return Err(Failure::Offline);
         }
         let connection =
             Http::new(unsafe { WinHttpConnect(session.0, wide(host).as_ptr(), port, 0) })?;
@@ -246,7 +277,7 @@ impl LocalClash {
         })
     }
 
-    fn get(&self, path: &str) -> Result<Value, String> {
+    fn get(&self, path: &str) -> Result<Value, Failure> {
         let request = Http::new(unsafe {
             WinHttpOpenRequest(
                 self.connection.0,
@@ -283,11 +314,11 @@ impl LocalClash {
                     null_mut(),
                 ) == 0
             {
-                return Err(OFFLINE.into());
+                return Err(Failure::Offline);
             }
         }
         if status != 200 {
-            return Err(format!("控制接口返回 HTTP {status}"));
+            return Err(Failure::Http(status));
         }
         let mut body = Vec::new();
         let mut buf = [0u8; 16384];
@@ -302,20 +333,20 @@ impl LocalClash {
                 )
             } == 0
             {
-                return Err(OFFLINE.into());
+                return Err(Failure::Offline);
             }
             if read == 0 {
                 break;
             }
             if body.len() + read as usize > 64 * 1024 * 1024 {
-                return Err(INVALID.into());
+                return Err(Failure::Invalid);
             }
             body.extend_from_slice(&buf[..read as usize]);
         }
-        serde_json::from_slice(&body).map_err(|_| INVALID.into())
+        serde_json::from_slice(&body).map_err(|_| Failure::Invalid)
     }
 
-    fn refresh(&mut self) -> Result<(), String> {
+    fn refresh(&mut self) -> Result<(), Failure> {
         if self
             .refreshed
             .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
@@ -325,7 +356,7 @@ impl LocalClash {
         let data = self.get("/proxies")?;
         self.types = data["proxies"]
             .as_object()
-            .ok_or(INVALID)?
+            .ok_or(Failure::Invalid)?
             .iter()
             .map(|(name, item)| {
                 (
@@ -651,10 +682,10 @@ impl Counter {
             .collect()
     }
 
-    fn step(&mut self, data: &Value, types: &Types, owners: &Owners) -> Result<Sample, String> {
+    fn step(&mut self, data: &Value, types: &Types, owners: &Owners) -> Result<Sample, Failure> {
         let now = [
-            data["uploadTotal"].as_u64().ok_or(INVALID)?,
-            data["downloadTotal"].as_u64().ok_or(INVALID)?,
+            data["uploadTotal"].as_u64().ok_or(Failure::Invalid)?,
+            data["downloadTotal"].as_u64().ok_or(Failure::Invalid)?,
         ];
         let reset = match self.last {
             None => true,
@@ -672,10 +703,10 @@ impl Counter {
         let conns = match data.get("connections") {
             Some(Value::Array(xs)) => xs.as_slice(),
             Some(Value::Null) => &[],
-            _ => return Err(INVALID.into()),
+            _ => return Err(Failure::Invalid),
         };
         for conn in conns {
-            let id = conn["id"].as_str().ok_or(INVALID)?;
+            let id = conn["id"].as_str().ok_or(Failure::Invalid)?;
             if current.contains_key(id) {
                 continue;
             }
@@ -712,8 +743,8 @@ impl Counter {
                 app.chars().take(260).collect()
             };
             let bytes = [
-                conn["upload"].as_u64().ok_or(INVALID)?,
-                conn["download"].as_u64().ok_or(INVALID)?,
+                conn["upload"].as_u64().ok_or(Failure::Invalid)?,
+                conn["download"].as_u64().ok_or(Failure::Invalid)?,
             ];
             let key = (
                 route(conn, types).to_owned(),

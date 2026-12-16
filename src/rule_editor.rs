@@ -1,5 +1,5 @@
 //! Local service overrides. Only a successful explicit save updates the caller.
-use crate::services::Rules;
+use crate::{i18n::tr, services::Rules};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -18,8 +18,14 @@ use windows_sys::Win32::{
 
 const INPUT: i32 = 101;
 const STATUS: i32 = 102;
-const HINT: &str = "清空后保存可恢复内置规则。";
 const LIMIT: usize = 8 * 1024 * 1024;
+
+fn hint() -> &'static str {
+    tr(
+        "Clear the list and save to restore the built-in rules.",
+        "清空后保存可恢复内置规则。",
+    )
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -79,9 +85,9 @@ fn template() -> Vec<u32> {
         0,
         0,
     ];
-    data.extend(wide("服务规则"));
+    data.extend(wide(tr("Service rules", "服务规则")));
     data.push(9);
-    data.extend(wide("Microsoft YaHei UI"));
+    data.extend(wide(tr("Segoe UI", "Microsoft YaHei UI")));
     let mut item = |id: i32, class: u16, rect: [u16; 4], styles: u32, text: &str| {
         if data.len() % 2 != 0 {
             data.push(0);
@@ -98,14 +104,20 @@ fn template() -> Vec<u32> {
         0x82,
         [12, 10, 348, 13],
         0,
-        "每行一条，域名包含子域名。自定义规则优先。",
+        tr(
+            "One rule per line. Each domain includes its subdomains. Custom rules take priority.",
+            "每行一条，域名包含子域名。自定义规则优先。",
+        ),
     );
     item(
         -1,
         0x82,
         [12, 25, 348, 13],
         0,
-        "例如  example.org = 示例服务",
+        tr(
+            "Example  example.org = Sample service",
+            "例如  example.org = 示例服务",
+        ),
     );
     item(
         INPUT,
@@ -118,15 +130,21 @@ fn template() -> Vec<u32> {
             | (ES_MULTILINE | ES_WANTRETURN | ES_AUTOHSCROLL | ES_AUTOVSCROLL) as u32,
         "",
     );
-    item(STATUS, 0x82, [12, 174, 348, 26], 0x80, HINT); // SS_NOPREFIX
+    item(STATUS, 0x82, [12, 174, 348, 26], 0x80, hint()); // SS_NOPREFIX
     item(
         IDOK,
         0x80,
         [238, 201, 58, 20],
         WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-        "保存",
+        tr("Save", "保存"),
     );
-    item(IDCANCEL, 0x80, [302, 201, 58, 20], WS_TABSTOP, "取消");
+    item(
+        IDCANCEL,
+        0x80,
+        [302, 201, 58, 20],
+        WS_TABSTOP,
+        tr("Cancel", "取消"),
+    );
     data.push(0);
     data.chunks_exact(2)
         .map(|p| u32::from(p[0]) | (u32::from(p[1]) << 16))
@@ -158,14 +176,27 @@ unsafe fn save(hwnd: HWND, dir: &Path) -> Result<Rules, String> {
     SetLastError(0);
     let len = GetWindowTextLengthW(input) as usize;
     if len == 0 && GetLastError() != 0 {
-        return Err("无法读取规则，原规则已保留。".into());
+        return Err(tr(
+            "Could not read the rules. Your saved rules are unchanged.",
+            "无法读取规则，原规则已保留。",
+        )
+        .into());
     }
     let mut text = vec![0u16; len + 1];
     let n = GetWindowTextW(input, text.as_mut_ptr(), text.len() as i32) as usize;
     if n != len {
-        return Err("无法完整读取规则，原规则已保留。".into());
+        return Err(tr(
+            "Could not read all rules. Your saved rules are unchanged.",
+            "无法完整读取规则，原规则已保留。",
+        )
+        .into());
     }
-    let value = String::from_utf16(&text[..n]).map_err(|_| "请删除无效字符后再保存。")?;
+    let value = String::from_utf16(&text[..n]).map_err(|_| {
+        tr(
+            "Remove any invalid characters and save again.",
+            "请删除无效字符后再保存。",
+        )
+    })?;
     let rules = Rules::parse(&value)?;
     rules.save(dir)?;
     Ok(rules)
@@ -200,13 +231,14 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     EndDialog(hwnd, IDOK as isize);
                 }
                 Err(why) => {
-                    SetDlgItemTextW(hwnd, STATUS, wide(&format!("未保存。{why}")).as_ptr());
+                    let prefix = tr("Changes not saved. ", "未保存。");
+                    SetDlgItemTextW(hwnd, STATUS, wide(&format!("{prefix}{why}")).as_ptr());
                     SetFocus(GetDlgItem(hwnd, INPUT));
                 }
             }
         }
         WM_COMMAND if id == INPUT && (wp >> 16) as u32 == EN_CHANGE => {
-            SetDlgItemTextW(hwnd, STATUS, wide(HINT).as_ptr());
+            SetDlgItemTextW(hwnd, STATUS, wide(hint()).as_ptr());
         }
         WM_COMMAND if id == IDCANCEL => {
             EndDialog(hwnd, IDCANCEL as isize);
@@ -234,7 +266,11 @@ pub fn edit(
         saved: None,
     };
     if state.initial.len() > LIMIT + 1 {
-        return Err("规则文件过大，无法在此编辑。".into());
+        return Err(tr(
+            "The rules file is too large to edit here.",
+            "规则文件过大，无法在此编辑。",
+        )
+        .into());
     }
     let data = template();
     // DialogBoxIndirectParamW destroys the modal window and all its controls
@@ -249,11 +285,19 @@ pub fn edit(
         )
     };
     match status {
-        -2 => Err("无法载入规则，原规则已保留。".into()),
-        -1 | 0 => Err(format!(
-            "无法打开服务规则窗口：{}",
-            io::Error::last_os_error()
-        )),
+        -2 => Err(tr(
+            "Could not load the rules. Your saved rules are unchanged.",
+            "无法载入规则，原规则已保留。",
+        )
+        .into()),
+        -1 | 0 => {
+            let err = io::Error::last_os_error();
+            let reason = tr(
+                "Could not open the service rules editor.",
+                "无法打开服务规则窗口。",
+            );
+            Err(format!("{reason} {err}"))
+        }
         _ => Ok(state.saved),
     }
 }
@@ -261,6 +305,21 @@ pub fn edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialog_uses_the_current_language_each_time_it_opens() {
+        fn includes(text: &str) -> bool {
+            let words: Vec<u16> = template()
+                .into_iter()
+                .flat_map(|x| [x as u16, (x >> 16) as u16])
+                .collect();
+            let label = wide(text);
+            words.windows(label.len()).any(|s| s == label.as_slice())
+        }
+        assert!(includes("Service rules") && includes("Save") && includes("Cancel"));
+        let _lang = crate::i18n::test_language(crate::i18n::Language::Chinese);
+        assert!(includes("服务规则") && includes("保存") && includes("取消"));
+    }
 
     #[test]
     fn prefill_targets_existing_value_or_appends_one_line() {

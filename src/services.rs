@@ -1,4 +1,5 @@
 //! Offline host classification. Rules affect presentation, never captured bytes.
+use crate::i18n::{tr, Language};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -10,6 +11,73 @@ use std::{
 
 const FILE: &str = "services.json";
 const UNKNOWN: &str = "未分类";
+
+// Only built-in labels use a private locale-independent key. User-entered
+// labels can therefore be identical to a translation without changing language.
+macro_rules! translated_services {
+    ($(($zh:literal, $en:literal)),+ $(,)?) => {
+        fn builtin_key(name: &'static str) -> &'static str {
+            match name {
+                $($zh => concat!("\0", $zh),)+
+                other => other,
+            }
+        }
+
+        pub(crate) fn service_label(key: &str, language: Language) -> &str {
+            match key {
+                $(concat!("\0", $zh) => match language {
+                    Language::English => $en,
+                    Language::Chinese => $zh,
+                },)+
+                other => other,
+            }
+        }
+    };
+}
+
+translated_services! {
+    ("阿里云盘", "Aliyun Drive"),
+    ("爱奇艺", "iQIYI"),
+    ("百度", "Baidu"),
+    ("百度地图", "Baidu Maps"),
+    ("百度网盘", "Baidu Netdisk"),
+    ("哔哩哔哩", "Bilibili"),
+    ("钉钉", "DingTalk"),
+    ("抖音", "Douyin"),
+    ("豆包", "Doubao"),
+    ("飞书", "Feishu"),
+    ("高德地图", "Amap"),
+    ("京东", "JD.com"),
+    ("快手", "Kuaishou"),
+    ("美团", "Meituan"),
+    ("拼多多", "Pinduoduo"),
+    ("淘宝", "Taobao"),
+    ("腾讯会议", "Tencent Meeting"),
+    ("腾讯视频", "Tencent Video"),
+    ("腾讯文档", "Tencent Docs"),
+    ("天猫", "Tmall"),
+    ("通义千问", "Qwen"),
+    ("网易邮箱", "NetEase Mail"),
+    ("网易云音乐", "NetEase Cloud Music"),
+    ("微博", "Weibo"),
+    ("微信", "WeChat"),
+    ("小红书", "Xiaohongshu"),
+    ("优酷", "Youku"),
+    ("支付宝", "Alipay"),
+    ("知乎", "Zhihu"),
+    ("智谱清言", "Zhipu Qingyan"),
+    ("Google 地图", "Google Maps"),
+    ("Google 翻译", "Google Translate"),
+    ("Google 日历", "Google Calendar"),
+    ("Google 搜索", "Google Search"),
+    ("Google 文档", "Google Docs"),
+    ("Google 相册", "Google Photos"),
+    ("Google 学术", "Google Scholar"),
+    ("QQ 音乐", "QQ Music"),
+    ("QQ 邮箱", "QQ Mail"),
+    ("Windows 更新", "Windows Update"),
+    ("未分类", "Unclassified"),
+}
 
 // Sorted by domain for allocation-free binary search. Deliberately exclude
 // shared infrastructure (googleapis.com, googlevideo.com, cloudfront.net,
@@ -229,11 +297,16 @@ pub(crate) fn domain(host: &str) -> Option<Cow<'_, str>> {
 }
 
 impl Rules {
+    #[cfg(test)]
+    pub fn classify<'a>(&'a self, host: &str) -> &'a str {
+        service_label(self.service_key(host), Language::current())
+    }
+
     /// Walk DNS labels from most to least specific. A user-defined parent
     /// always outranks even a more specific built-in subdomain.
-    pub fn classify<'a>(&'a self, host: &str) -> &'a str {
+    pub(crate) fn service_key<'a>(&'a self, host: &str) -> &'a str {
         let Some(normalized) = domain(host.trim()) else {
-            return UNKNOWN;
+            return builtin_key(UNKNOWN);
         };
         let mut suffix = normalized.as_ref();
         let mut built_in = None;
@@ -245,7 +318,7 @@ impl Rules {
                 if let Ok(i) = BUILTINS.binary_search_by(|(key, _)| (*key).cmp(suffix)) {
                     let result = BUILTINS[i].1;
                     if self.overrides.is_empty() {
-                        return result;
+                        return builtin_key(result);
                     }
                     built_in = Some(result);
                 }
@@ -255,7 +328,7 @@ impl Rules {
             };
             suffix = rest;
         }
-        built_in.unwrap_or(UNKNOWN)
+        builtin_key(built_in.unwrap_or(UNKNOWN))
     }
 
     pub fn overrides(&self) -> &BTreeMap<String, String> {
@@ -264,23 +337,38 @@ impl Rules {
 
     fn insert(&mut self, key: &str, value: &str) -> Result<(), String> {
         let key = key.trim();
-        let normalized = domain(key.strip_prefix("*.").unwrap_or(key))
-            .ok_or("请输入完整域名，如 example.com。请去掉协议、路径、端口和 IP 地址。")?;
+        let normalized = domain(key.strip_prefix("*.").unwrap_or(key)).ok_or(tr(
+            "Enter a domain such as example.com. Omit protocols, paths, ports and IP addresses.",
+            "请输入完整域名，如 example.com。请去掉协议、路径、端口和 IP 地址。",
+        ))?;
         let service = value.trim();
         if service.is_empty() {
-            return Err("请在等号右侧填写服务名。".into());
+            return Err(tr(
+                "Enter a service name after the equals sign.",
+                "请在等号右侧填写服务名。",
+            )
+            .into());
         }
         if service.contains('=')
             || service.chars().any(|c| {
                 c.is_control() || matches!(c, '\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
             })
         {
-            return Err("服务名不能包含等号、换行或控制字符。".into());
+            return Err(tr(
+                "Service names cannot contain equals signs, line breaks or control characters.",
+                "服务名不能包含等号、换行或控制字符。",
+            )
+            .into());
         }
         if self.overrides.contains_key(normalized.as_ref()) {
-            return Err(format!(
-                "域名 {normalized} 重复。请为每个域名只保留一条规则。"
-            ));
+            return Err(match Language::current() {
+                Language::English => {
+                    format!("Duplicate domain {normalized}. Keep only one rule per domain.")
+                }
+                Language::Chinese => {
+                    format!("域名 {normalized} 重复。请为每个域名只保留一条规则。")
+                }
+            });
         }
         self.overrides
             .insert(normalized.into_owned(), service.to_owned());
@@ -297,10 +385,20 @@ impl Rules {
             let number = index + 1;
             let (key, value) = line
                 .split_once('=')
-                .ok_or_else(|| format!("第 {number} 行缺少等号。请使用「域名 = 服务名」格式。"))?;
+                .ok_or_else(|| match Language::current() {
+                    Language::English => {
+                        format!("Line {number} needs an equals sign. Use domain = service.")
+                    }
+                    Language::Chinese => {
+                        format!("第 {number} 行缺少等号。请使用「域名 = 服务名」格式。")
+                    }
+                })?;
             rules
                 .insert(key, value)
-                .map_err(|e| format!("第 {number} 行，{e}"))?;
+                .map_err(|e| match Language::current() {
+                    Language::English => format!("Line {number} — {e}"),
+                    Language::Chinese => format!("第 {number} 行，{e}"),
+                })?;
         }
         Ok(rules)
     }
@@ -317,30 +415,41 @@ impl Rules {
         let bytes = match fs::read(dir.join(FILE)) {
             Ok(data) => data,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(format!("无法读取 {FILE}。{e}")),
+            Err(e) => {
+                return Err(format!(
+                    "{} {e}",
+                    tr("Cannot read services.json.", "无法读取 services.json。")
+                ))
+            }
         };
         let entries: BTreeMap<String, String> = serde_json::from_slice(
             bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
         )
-        .map_err(|err| {
-            format!(
-                "{FILE} 第 {} 行的 JSON 格式有误。请使用域名和服务名组成的对象。",
-                err.line()
-            )
+        .map_err(|err| match Language::current() {
+            Language::English => format!("Invalid JSON in {FILE} on line {}. Use an object mapping domains to service names.", err.line()),
+            Language::Chinese => format!("{FILE} 第 {} 行的 JSON 格式有误。请使用域名和服务名组成的对象。", err.line()),
         })?;
         let mut rules = Self::default();
         for (key, value) in entries {
-            rules
-                .insert(&key, &value)
-                .map_err(|e| format!("{FILE} 中的规则无效。{e}"))?;
+            rules.insert(&key, &value).map_err(|e| {
+                format!(
+                    "{} {e}",
+                    tr(
+                        "Invalid rule in services.json.",
+                        "services.json 中的规则无效。"
+                    )
+                )
+            })?;
         }
         Ok(rules)
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let json = serde_json::to_string_pretty(self.overrides()).map_err(|e| e.to_string())?;
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let save_error = tr("Cannot save services.json.", "无法保存 services.json。");
+        let json = serde_json::to_string_pretty(self.overrides())
+            .map_err(|e| format!("{save_error} {e}"))?;
+        fs::create_dir_all(dir).map_err(|e| format!("{save_error} {e}"))?;
         // Exclusive creation prevents overwriting a stale temp file. Rename only
         // after a successful flush, on the same volume as the previous settings.
         let (path, mut file) = loop {
@@ -349,7 +458,7 @@ impl Rules {
             match fs::File::create_new(&path) {
                 Ok(file) => break (path, file),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("无法写入 {FILE}。{e}")),
+                Err(e) => return Err(format!("{save_error} {e}")),
             }
         };
         let result = writeln!(file, "{json}").and_then(|_| file.sync_all());
@@ -358,7 +467,7 @@ impl Rules {
         if result.is_err() {
             let _ = fs::remove_file(path);
         }
-        result.map_err(|e| format!("无法保存 {FILE}。{e}"))
+        result.map_err(|e| format!("{save_error} {e}"))
     }
 }
 
@@ -367,7 +476,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn english_and_chinese_builtins_and_user_labels_are_independent() {
+        let rules = Rules::parse("my.example = 微信\nother.example = Unclassified").unwrap();
+        for &(host, _) in BUILTINS {
+            assert!(rules.classify(host).is_ascii(), "{host}");
+        }
+        assert_eq!(rules.classify("weixin.qq.com"), "WeChat");
+        assert_eq!(rules.classify("www.bilibili.com"), "Bilibili");
+        assert_eq!(rules.classify("unknown.example"), "Unclassified");
+        assert_eq!(rules.classify("my.example"), "微信");
+        let key = rules.service_key("weixin.qq.com");
+        assert_ne!(key, rules.service_key("my.example"));
+        let _lang = crate::i18n::test_language(Language::Chinese);
+        assert_eq!(rules.service_key("weixin.qq.com"), key);
+        assert_eq!(rules.classify("weixin.qq.com"), "微信");
+        assert_eq!(rules.classify("other.example"), "Unclassified");
+        assert_eq!(rules.classify("unknown.example"), "未分类");
+    }
+
+    #[test]
+    fn english_errors_include_original_line_numbers() {
+        let err = Rules::parse(" # note\nexample.org = One\n*.example.org = Two").unwrap_err();
+        assert!(err.contains("Line 3") && err.contains("Duplicate domain"));
+        assert!(Rules::parse("\nhttps://example.org = A")
+            .unwrap_err()
+            .starts_with("Line 2"));
+        assert!(Rules::parse("missing").unwrap_err().contains("equals sign"));
+    }
+
+    #[test]
     fn builtins_are_sorted_unique_and_reachable() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let rules = Rules::default();
         assert!(BUILTINS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         for &(key, name) in BUILTINS {
@@ -378,6 +517,7 @@ mod tests {
 
     #[test]
     fn product_specific_hosts_and_provider_boundaries() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let rules = Rules::default();
         for (host, expected) in [
             ("ChatGPT.COM.", "ChatGPT"),
@@ -403,6 +543,7 @@ mod tests {
 
     #[test]
     fn unknown_ambiguous_or_lookalike_hosts_stay_unclassified() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let rules = Rules::default();
         for host in [
             "",
@@ -431,6 +572,7 @@ mod tests {
 
     #[test]
     fn user_rules_take_priority_then_longest_suffix_wins() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let rules = Rules::parse("\u{feff}  # 本地分类\r\n\r\n *.Google.COM. = 自定义服务 \r\nmedia.GOOGLE.com=视频\r\nservice.media.google.com = 素材库").unwrap();
         assert_eq!(rules.classify("google.com"), "自定义服务");
         assert_eq!(rules.classify("gemini.google.com"), "自定义服务");
@@ -446,6 +588,7 @@ mod tests {
 
     #[test]
     fn normalized_duplicates_and_bad_lines_have_their_original_line_number() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
         let duplicate =
             Rules::parse(" # 注释\n *.Example.COM = 一\n\nexample.com. = 二").unwrap_err();
         assert!(duplicate.contains("第 4 行"));
