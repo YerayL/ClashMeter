@@ -1,0 +1,748 @@
+#![windows_subsystem = "windows"]
+#![allow(non_snake_case)]
+
+mod capture;
+mod paint;
+mod profiles;
+mod report;
+mod storage;
+mod tray;
+
+use paint::{scale, units, Fonts, Layout, LIST, STEP};
+use report::{Report, View, PERIODS};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    mem::zeroed,
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use storage::{Book, Settings};
+use tray::{Action, Instance, Tray};
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::{InvalidateRect, ScreenToClient},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Controls::{EM_SETCUEBANNER, EM_SETSEL},
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+pub type Rows = BTreeMap<(String, String, String), [u64; 2]>;
+type Frame = Result<capture::Sample, String>;
+const MENU: u32 = WM_APP + 50;
+const SHOW: u32 = WM_APP + 51;
+const EXIT: u32 = WM_APP + 52;
+const RESIZE: u32 = WM_APP + 53;
+const CLEAR: u32 = WM_APP + 54;
+const SEARCH: u32 = WM_APP + 55;
+const SETTINGS: usize = 1;
+const DATES: usize = 2;
+const TIMER: usize = 7;
+
+thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn post(hwnd: HWND, msg: u32, id: usize) {
+    unsafe {
+        PostMessageW(hwnd, msg, id, 0);
+    }
+}
+fn alert(hwnd: HWND, s: &str) {
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(s).as_ptr(),
+            w!("ClashMeter"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn sampler() -> mpsc::Receiver<Frame> {
+    let (tx, rx) = mpsc::sync_channel(8);
+    thread::spawn(move || {
+        let mut cap = capture::Capture::new();
+        loop {
+            let start = Instant::now();
+            let result = cap.poll();
+            let delay = Duration::from_millis(if result.is_ok() { 500 } else { 3000 });
+            if tx.send(result).is_err() {
+                break;
+            }
+            thread::sleep(delay.saturating_sub(start.elapsed()));
+        }
+    });
+    rx
+}
+
+struct App {
+    hwnd: HWND,
+    edit: HWND,
+    icon: HICON,
+    layout: Layout,
+    dpi: i32,
+    fonts: Fonts,
+    instance: Instance,
+    tray: Tray,
+    dir: PathBuf,
+    prefs: Settings,
+    book: Book,
+    rx: mpsc::Receiver<Frame>,
+    last_save: Instant,
+    status: String,
+    connected: bool,
+    error: String,
+    period: String,
+    view: View,
+    report: Report,
+    offset: [usize; 2],
+    dragging: Option<(usize, i32)>,
+    dirty: bool,
+}
+
+impl App {
+    fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
+    }
+    fn redraw(&self) {
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+    fn clamp(&mut self) {
+        for (i, n) in [self.report.apps.len(), self.report.hosts.len()]
+            .into_iter()
+            .enumerate()
+        {
+            self.offset[i] = self.offset[i].min(n.saturating_sub(self.layout.pagesize));
+        }
+    }
+    fn render(&mut self) {
+        match self.book.get(&self.period) {
+            Ok(rows) => {
+                self.report = self.view.report(&rows);
+                self.clamp();
+                self.dirty = false;
+            }
+            Err(_) => self.error = "无法读取历史记录".into(),
+        }
+        self.redraw();
+    }
+    fn reset(&mut self) {
+        self.offset = [0, 0];
+        self.view.selected = None;
+        self.render();
+    }
+    fn resize(&mut self) {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
+        if self.dpi != dpi {
+            self.fonts = Fonts::new(dpi);
+            self.dpi = dpi;
+        }
+        self.layout = Layout::new(self.hwnd, dpi);
+        let (l, r) = self.layout.edit();
+        unsafe {
+            SendMessageW(self.edit, WM_SETFONT, self.fonts.0[6] as usize, 1);
+            MoveWindow(
+                self.edit,
+                scale(l + 11, dpi),
+                scale(24, dpi),
+                scale(r - l - 43, dpi),
+                scale(21, dpi),
+                1,
+            );
+        }
+        self.clamp();
+        self.redraw();
+    }
+    fn tick(&mut self) {
+        if self.instance.requested() {
+            post(self.hwnd, SHOW, 0);
+        }
+        while let Ok(frame) = self.rx.try_recv() {
+            match frame {
+                Ok(s) => {
+                    let status = format!("{} 条活动连接", s.count);
+                    self.dirty |= !self.connected
+                        || status != self.status
+                        || self.period == "当前连接"
+                        || !s.delta.is_empty()
+                        || s.change != [0, 0];
+                    self.status = status;
+                    self.connected = true;
+                    self.book.accept(s.live, s.delta, s.change);
+                }
+                Err(e) => {
+                    self.dirty |= self.connected || self.status != e;
+                    self.status = e;
+                    self.connected = false;
+                    self.book.accept(Rows::new(), Rows::new(), [0, 0]);
+                }
+            }
+        }
+        if self.last_save.elapsed() >= Duration::from_secs(10) {
+            self.dirty = true;
+            self.error = if self.book.flush().is_err() {
+                "历史记录写入失败".into()
+            } else {
+                String::new()
+            };
+            self.last_save = Instant::now();
+        }
+        if self.dirty && self.visible() {
+            self.render();
+        }
+    }
+    fn wheel(&mut self, x: i32, amount: i32) {
+        let i = usize::from(x >= self.layout.mid);
+        self.offset[i] = self.offset[i].saturating_add_signed(-3 * amount.signum() as isize);
+        self.clamp();
+        self.redraw();
+    }
+    fn drag(&mut self, y: i32) {
+        let Some((i, grab)) = self.dragging else {
+            return;
+        };
+        let n = [self.report.apps.len(), self.report.hosts.len()][i];
+        if let Some((_, _, travel)) = self.layout.scrollbar(self.offset[i], n) {
+            let pos = (y - LIST - 2 - grab).clamp(0, travel) as usize;
+            self.offset[i] =
+                (pos * (n - self.layout.pagesize) + travel as usize / 2) / travel as usize;
+            self.redraw();
+        }
+    }
+    fn pick(&mut self, index: usize, arrow: bool) {
+        if let Some(r) = self.report.apps.get(index) {
+            if arrow && r.branch && r.open && !self.view.search.is_empty() {
+                // Matches stay expanded while searching.
+                self.view.selected = Some(r.key.clone());
+            } else {
+                self.view.select(r, arrow);
+            }
+            self.offset[1] = 0;
+            self.render();
+        }
+    }
+    fn click(&mut self, x: i32, y: i32) {
+        let m = self.layout;
+        if (LIST..m.h - 18).contains(&y) {
+            for (i, end) in [m.mid - 6, m.w - 18].into_iter().enumerate() {
+                let n = [self.report.apps.len(), self.report.hosts.len()][i];
+                if (end - 11..=end).contains(&x) {
+                    if let Some((top, len, _)) = m.scrollbar(self.offset[i], n) {
+                        let grab = if (top..top + len).contains(&y) {
+                            y - top
+                        } else {
+                            len / 2
+                        };
+                        self.dragging = Some((i, grab));
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
+                        self.drag(y);
+                        return;
+                    }
+                }
+            }
+        }
+        let (l, r) = m.edit();
+        if (13..55).contains(&y) && (l..r).contains(&x) {
+            if x >= r - 32 {
+                post(self.hwnd, CLEAR, 0);
+            } else {
+                unsafe {
+                    SetFocus(self.edit);
+                }
+            }
+            return;
+        }
+        unsafe {
+            SetFocus(self.hwnd);
+        }
+        if (13..55).contains(&y) {
+            if (m.w - 90..m.w - 16).contains(&x) {
+                post(self.hwnd, MENU, SETTINGS);
+            }
+            if (m.w - 232..m.w - 99).contains(&x) {
+                post(self.hwnd, MENU, DATES);
+            }
+        } else if (65..157).contains(&y) {
+            for i in 0..4 {
+                let (l, r) = m.card(i);
+                if (l..r).contains(&x) {
+                    self.view.route = i;
+                    self.reset();
+                    break;
+                }
+            }
+        } else if (170..218).contains(&y) && x < m.mid {
+            self.view.selected = None;
+            self.offset[1] = 0;
+            self.render();
+        } else if (218..LIST).contains(&y) && x > m.mid {
+            let cols = m.columns();
+            for i in 0..5 {
+                if (cols[i]..cols[i + 1]).contains(&x) {
+                    self.view.asc = if self.view.sort == i {
+                        !self.view.asc
+                    } else {
+                        i == 0
+                    };
+                    self.view.sort = i;
+                    self.offset[1] = 0;
+                    self.render();
+                    break;
+                }
+            }
+        } else if y >= LIST && y < LIST + STEP * m.pagesize as i32 && (18..m.mid - 6).contains(&x) {
+            self.pick(self.offset[0] + ((y - LIST) / STEP) as usize, x < 52);
+        }
+    }
+    fn key(&mut self, key: u16) {
+        if self.report.apps.is_empty() {
+            return;
+        }
+        let current = self
+            .report
+            .apps
+            .iter()
+            .position(|a| self.view.selected.as_ref() == Some(&a.key));
+        let mut i = current.unwrap_or(0);
+        match key {
+            VK_DOWN if current.is_some() => i = (i + 1).min(self.report.apps.len() - 1),
+            VK_UP => i = i.saturating_sub(1),
+            VK_LEFT if self.report.apps[i].key.1.is_some() => {
+                while i > 0 && self.report.apps[i].key.1.is_some() {
+                    i -= 1;
+                }
+            }
+            VK_LEFT if self.report.apps[i].open => {
+                self.pick(i, true);
+                return;
+            }
+            VK_RIGHT if self.report.apps[i].open => i += 1,
+            VK_DOWN | VK_RIGHT | VK_RETURN => (),
+            _ => return,
+        }
+        self.pick(i, false);
+        if i < self.offset[0] {
+            self.offset[0] = i;
+        } else if i >= self.offset[0] + self.layout.pagesize {
+            self.offset[0] = i + 1 - self.layout.pagesize;
+        }
+    }
+    fn choose(&mut self, command: usize, dates: &[String]) -> Result<(), String> {
+        if command >= 100 {
+            if let Some(period) = dates.get(command - 100) {
+                self.period = period.clone();
+                self.reset();
+            }
+            return Ok(());
+        }
+        let mut prefs = self.prefs;
+        match command {
+            1 => prefs.split_profiles = !prefs.split_profiles,
+            2 => prefs.close_to_tray = !prefs.close_to_tray,
+            3 => prefs.start_hidden = !prefs.start_hidden,
+            4 => return storage::set_startup(!storage::startup_enabled()),
+            5 => {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+                return Ok(());
+            }
+            6 => {
+                std::process::Command::new("explorer.exe")
+                    .arg(&self.dir)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            7 => {
+                post(self.hwnd, EXIT, 0);
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        prefs.save(&self.dir)?;
+        self.prefs = prefs;
+        if command == 1 {
+            self.view.split = prefs.split_profiles;
+            self.view.opened.clear();
+            self.reset();
+        }
+        Ok(())
+    }
+    fn event(&mut self, msg: u32, wp: usize, lp: isize) -> Option<isize> {
+        if let Some(event) = self.tray.handle(msg, wp, lp) {
+            match event {
+                Action::Show => post(self.hwnd, SHOW, 0),
+                Action::Settings => post(self.hwnd, SHOW, SETTINGS),
+                Action::Quit => post(self.hwnd, EXIT, 0),
+            }
+            return Some(0);
+        }
+        let x = units(lp as i16 as i32, self.dpi);
+        let y = units((lp >> 16) as i16 as i32, self.dpi);
+        match msg {
+            WM_PAINT => paint::draw(self, self.hwnd),
+            WM_TIMER if wp == TIMER => self.tick(),
+            WM_SIZE if wp != SIZE_MINIMIZED as usize => self.resize(),
+            RESIZE => {
+                self.resize();
+                self.render();
+            }
+            WM_KEYDOWN => self.key(wp as u16),
+            WM_MOUSEWHEEL => {
+                let mut pt = POINT {
+                    x: lp as i16 as i32,
+                    y: (lp >> 16) as i16 as i32,
+                };
+                unsafe {
+                    ScreenToClient(self.hwnd, &mut pt);
+                }
+                self.wheel(units(pt.x, self.dpi), (wp >> 16) as i16 as i32);
+            }
+            WM_LBUTTONDOWN => self.click(x, y),
+            WM_MOUSEMOVE if self.dragging.is_some() => self.drag(y),
+            WM_CAPTURECHANGED => self.dragging = None,
+            WM_LBUTTONUP if self.dragging.is_some() => {
+                self.dragging = None;
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            WM_COMMAND if (wp >> 16) as u32 == EN_CHANGE => post(self.hwnd, SEARCH, 0),
+            SEARCH => {
+                let mut text = [0u16; 512];
+                let n = unsafe { GetWindowTextW(self.edit, text.as_mut_ptr(), 512) };
+                self.view.search = String::from_utf16_lossy(&text[..n.max(0) as usize]);
+                self.reset();
+            }
+            WM_CLOSE => {
+                if self.prefs.close_to_tray && self.tray.active() {
+                    unsafe {
+                        ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                } else {
+                    post(self.hwnd, EXIT, 0);
+                }
+            }
+            WM_QUERYENDSESSION => {
+                let _ = self.book.flush();
+                return Some(1);
+            }
+            _ => return None,
+        }
+        Some(0)
+    }
+}
+
+fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+// Native menus and modal dialogs pump messages. Never keep a mutable
+// application borrow while tracking a menu, showing a dialog or exiting.
+unsafe fn popup(hwnd: HWND, kind: usize) {
+    let Some((prefs, m, dpi, tray, mut dates, period)) = with_app(|a| {
+        (
+            a.prefs,
+            a.layout,
+            a.dpi,
+            a.tray.active(),
+            if kind == DATES {
+                a.book.dates()
+            } else {
+                Vec::new()
+            },
+            a.period.clone(),
+        )
+    }) else {
+        return;
+    };
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let item = |id, txt: &str, checked: bool, enabled: bool| {
+        let flags = if checked { MF_CHECKED } else { 0 } | if enabled { 0 } else { MF_GRAYED };
+        AppendMenuW(menu, flags, id, wide(txt).as_ptr());
+    };
+    let separator = || {
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    };
+    if kind == SETTINGS {
+        item(1, "分开显示浏览器独立目录", prefs.split_profiles, true);
+        item(4, "开机自启", storage::startup_enabled(), true);
+        item(3, "启动时隐藏到托盘", prefs.start_hidden, tray);
+        item(2, "关闭窗口时隐藏到托盘", prefs.close_to_tray, tray);
+        separator();
+        item(5, "隐藏到托盘", false, tray);
+        item(6, "打开数据目录", false, true);
+        separator();
+        item(7, "退出", false, true);
+    } else {
+        dates.splice(0..0, PERIODS.iter().map(|p| p.to_string()));
+        for (i, d) in dates.iter().enumerate() {
+            if i == PERIODS.len() {
+                separator();
+            }
+            item(100 + i, d, *d == period, true);
+        }
+    }
+    let mut pt = POINT {
+        x: scale(m.w - if kind == SETTINGS { 18 } else { 100 }, dpi),
+        y: scale(54, dpi),
+    };
+    windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    );
+    DestroyMenu(menu);
+    if cmd != 0 {
+        if let Some(Err(e)) = with_app(|a| a.choose(cmd as usize, &dates)) {
+            alert(hwnd, &e);
+        }
+    }
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if tray::dispatch_popup(hwnd, msg) {
+        return 0;
+    }
+    match msg {
+        WM_ERASEBKGND => return 1,
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return 0;
+        }
+        WM_GETMINMAXINFO => {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let mi = &mut *(lp as *mut MINMAXINFO);
+            mi.ptMinTrackSize = POINT {
+                x: scale(875, dpi),
+                y: scale(475, dpi),
+            };
+            return 0;
+        }
+        WM_DPICHANGED => {
+            let r = *(lp as *const RECT);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            post(hwnd, RESIZE, 0);
+            return 0;
+        }
+        MENU => {
+            popup(hwnd, wp);
+            return 0;
+        }
+        SHOW => {
+            ShowWindow(
+                hwnd,
+                if IsIconic(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            SetForegroundWindow(hwnd);
+            post(hwnd, RESIZE, 0);
+            if wp == SETTINGS {
+                post(hwnd, MENU, SETTINGS);
+            }
+            return 0;
+        }
+        CLEAR => {
+            if let Some(edit) = with_app(|a| a.edit) {
+                SetWindowTextW(edit, w!(""));
+                SetFocus(hwnd);
+            }
+            return 0;
+        }
+        EXIT => {
+            if let Some(Err(_)) = with_app(|a| {
+                a.tick();
+                a.book.flush()
+            }) {
+                if MessageBoxW(
+                    hwnd,
+                    w!("当前统计尚未写入磁盘，仍要退出吗？"),
+                    w!("ClashMeter"),
+                    MB_ICONWARNING | MB_YESNO,
+                ) != IDYES
+                {
+                    return 0;
+                }
+            }
+            KillTimer(hwnd, TIMER);
+            APP.with(|c| {
+                drop(c.borrow_mut().take());
+            });
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        _ => (),
+    }
+    if let Some(Some(result)) = with_app(|a| a.event(msg, wp, lp)) {
+        return result;
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+unsafe fn run() -> Result<(), String> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("无法定位用户数据目录")?)
+        .join("ClashMeter");
+    let Some(instance) = tray::acquire(&dir)? else {
+        return Ok(());
+    };
+    let book = Book::open(&dir)?;
+    let prefs = Settings::load(&dir);
+    let module = GetModuleHandleW(null());
+    let icon = LoadIconW(module, 1 as *const u16);
+    let class = w!("ClashMeterWindow");
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(proc),
+        hInstance: module,
+        hIcon: icon,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: class,
+        ..zeroed()
+    };
+    if RegisterClassW(&wc) == 0 {
+        return Err("无法注册窗口类".into());
+    }
+    let dpi = GetDpiForSystem().max(96) as i32;
+    let width = scale(1140, dpi).min(GetSystemMetrics(SM_CXSCREEN) - 32);
+    let height = scale(710, dpi).min(GetSystemMetrics(SM_CYSCREEN) - 75);
+    let hwnd = CreateWindowExW(
+        0,
+        class,
+        w!("ClashMeter"),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+        (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+        width,
+        height,
+        null_mut(),
+        null_mut(),
+        module,
+        null(),
+    );
+    if hwnd.is_null() {
+        return Err("无法创建主窗口".into());
+    }
+    let edit = CreateWindowExW(
+        0,
+        w!("EDIT"),
+        null(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        0,
+        0,
+        10,
+        10,
+        hwnd,
+        null_mut(),
+        module,
+        null(),
+    );
+    if edit.is_null() {
+        return Err("无法创建搜索框".into());
+    }
+    SendMessageW(edit, EM_SETCUEBANNER, 1, w!("搜索软件或域名") as isize);
+    let tray = Tray::new(hwnd, icon);
+    let background =
+        tray.active() && (prefs.start_hidden || std::env::args_os().any(|x| x == "--background"));
+    let mut app = App {
+        hwnd,
+        edit,
+        icon,
+        layout: Layout::new(hwnd, dpi),
+        dpi,
+        fonts: Fonts::new(dpi),
+        instance,
+        tray,
+        dir,
+        prefs,
+        book,
+        rx: sampler(),
+        last_save: Instant::now(),
+        status: "正在连接".into(),
+        connected: false,
+        error: String::new(),
+        period: PERIODS[0].into(),
+        view: View {
+            split: prefs.split_profiles,
+            sort: 3,
+            ..View::default()
+        },
+        report: Report::default(),
+        offset: [0, 0],
+        dragging: None,
+        dirty: true,
+    };
+    app.resize();
+    if !background {
+        app.render();
+    }
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    SetTimer(hwnd, TIMER, 250, None);
+    if !background {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+    }
+    let mut m: MSG = zeroed();
+    while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        if m.message == WM_KEYDOWN && (m.hwnd == hwnd || m.hwnd == edit) {
+            if m.wParam == b'F' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
+                SetFocus(edit);
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+                continue;
+            }
+            if m.wParam == VK_ESCAPE as usize {
+                post(hwnd, CLEAR, 0);
+                continue;
+            }
+            if m.hwnd == edit && m.wParam == VK_RETURN as usize {
+                SetFocus(hwnd);
+                continue;
+            }
+        }
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    Ok(())
+}
+
+fn main() {
+    unsafe {
+        if let Err(e) = run() {
+            alert(null_mut(), &e);
+        }
+    }
+}

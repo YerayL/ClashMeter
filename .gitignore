@@ -1,7 +1,7 @@
 # User activity and settings, including the original portable layout
 *.sqlite*
 *.db*
-*.lock
+traffic.lock
 *.log
 settings.json*
 data/
@@ -9,7 +9,8 @@ data/
 *.yml
 .env*
 *.lnk
-# Python and build output
+# Tooling and build output
+/target/
 __pycache__/
 *.py[cod]
 .venv/
