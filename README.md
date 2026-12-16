@@ -79,8 +79,10 @@ ClashMeter uses one data source at a time. Switching clients keeps your history 
 
 | FlClash mode | What ClashMeter can show |
 | --- | --- |
-| **General → Traffic usage** on, external controller off | With [FlClash v0.9.6](https://github.com/concord-net/FlClash/releases/tag/v0.9.6), ClashMeter reads new app and destination totals from the local usage database. Updates arrive in batches. Devices appear as **Unknown source**. Active connections and browser profile details are unavailable. |
+| **General → Traffic usage** on, external controller off | With [FlClash v0.9.6](https://github.com/concord-net/FlClash/releases/tag/v0.9.6), ClashMeter counts new traffic under **This PC**. The Devices tab shows just that row and explains why individual devices are unavailable. Updates arrive in batches. Active connections and separate browser profiles require the controller. |
 | **General → Inbound → External controller** on | Live connections, device IPs and browser profiles when available. Keep the controller on loopback and retain its secret. There is no need to enable LAN access or CORS. |
+
+The local usage database omits source IPs, so **This PC** can include traffic from other devices that shared the proxy while the controller was off. In this mode, Devices groups older **Unknown source** rows under **This PC** for display and hides previously identified LAN devices. Turning the controller back on restores the device list and the device filter in Services. Saved history stays intact.
 
 ClashMeter checks the Windows folders `%APPDATA%\com.follow\clash` and `%APPDATA%\com.follow\flclash`. It reads the saved controller settings from `shared_preferences.json` or, for older configurations, `config.yaml`. Local statistics use read-only access to `usage.sqlite`. Existing FlClash history stays in FlClash.
 

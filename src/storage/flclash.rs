@@ -67,12 +67,13 @@ impl Usage {
             let name = app.rsplit(['/', '\\']).next().unwrap_or_default().trim();
             let name = if name.is_empty() { "未识别" } else { name };
             let host = clean_host(&stmt.string(2)?);
-            // Neither a source IP nor a browser profile exists in this table.
+            // FlClash's local usage table has no device or browser profile.
+            // Attribute these increments to this PC only in this reader.
             let key = (
                 route.into(),
                 name.chars().take(260).collect(),
                 host,
-                "unknown".into(),
+                "local".into(),
             );
             add(
                 &mut now,
@@ -139,7 +140,7 @@ mod tests {
                 "代理".into(),
                 "test.exe".into(),
                 "example.com".into(),
-                "unknown".into()
+                "local".into()
             )],
             [13, 29]
         );
@@ -148,7 +149,7 @@ mod tests {
                 "直连".into(),
                 "未识别".into(),
                 "example.org".into(),
-                "unknown".into()
+                "local".into()
             )],
             [6, 8]
         );

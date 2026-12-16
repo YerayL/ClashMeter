@@ -148,6 +148,8 @@ pub struct Report {
 #[derive(Default)]
 pub struct View {
     pub panel: Panel,
+    // Runtime capability of the current reader, never a saved preference.
+    pub local_only: bool,
     pub rules: Rules,
     pub device_filter: Option<String>,
     pub aliases: Aliases,
@@ -219,8 +221,18 @@ fn rank(a: &(&str, Bytes), b: &(&str, Bytes)) -> std::cmp::Ordering {
 }
 
 impl View {
+    pub fn set_local_only(&mut self, local: bool) {
+        if self.local_only != local {
+            self.local_only = local;
+            self.device_filter = None;
+            if self.panel == Panel::Devices {
+                self.selected = None;
+            }
+        }
+    }
+
     pub fn switch(&mut self, panel: Panel) {
-        if self.panel == Panel::Devices && panel == Panel::Services {
+        if !self.local_only && self.panel == Panel::Devices && panel == Panel::Services {
             // Preserve the device key, not the editable (and possibly non-unique) alias.
             self.device_filter = self
                 .selected
@@ -296,7 +308,13 @@ impl View {
         let q = self.search.trim().to_lowercase();
         // Seed the selected device even when a route or period is empty.
         // Switching to Services must never broaden a selection implicitly.
-        if self.panel == Panel::Devices {
+        if self.panel == Panel::Devices && self.local_only {
+            // Show the one available device even before FlClash's first batch.
+            if q.is_empty() {
+                parents.insert("local", [0, 0]);
+                children.entry("local").or_default();
+            }
+        } else if self.panel == Panel::Devices {
             if let Some(Key(group, member)) = &self.selected {
                 parents.entry(group).or_default();
                 let parts = children.entry(group).or_default();
@@ -307,10 +325,20 @@ impl View {
         }
         for ((route, app, host, device), &v) in rows {
             let device = device.as_str();
+            // Never relabel previously identified LAN traffic as local. Older
+            // unattributed rows are grouped for display only in this view.
+            let device = if self.local_only && self.panel == Panel::Devices {
+                match device {
+                    "local" | "unknown" => "local",
+                    _ => continue,
+                }
+            } else {
+                device
+            };
             let remote = is_remote(device);
             // Build the menu before any filter. The summary cards are scoped
             // to the selected device, but span every route and search result.
-            if self.panel == Panel::Services {
+            if self.panel == Panel::Services && !self.local_only {
                 device_ids.insert(device);
                 let include = match self.device_filter.as_deref() {
                     None => true,
@@ -385,7 +413,7 @@ impl View {
             matches.push((root, member, host, v));
             result.total += size(v);
         }
-        if self.panel == Panel::Services {
+        if self.panel == Panel::Services && !self.local_only {
             self.device_menu(device_ids, &mut result);
         }
         let label = |a: &str| -> String {
@@ -776,6 +804,64 @@ mod tests {
         .map(|(r, a, ip, p)| ((r.into(), a.into(), "example.org".into(), ip.into()), p))
         .collect()
     }
+    #[test]
+    fn local_usage_hides_other_devices_and_restores_history_without_rewriting_it() {
+        let _lang = crate::i18n::test_language(Language::Chinese);
+        let rows = devices();
+        let mut view = View {
+            panel: Panel::Devices,
+            route: 3,
+            ..View::default()
+        };
+        let original = view.report(&rows);
+        view.selected = Some(Key(REMOTE.into(), Some("192.0.2.10".into())));
+        view.set_local_only(true);
+        let report = view.report(&rows);
+        assert!(view.selected.is_none());
+        assert_eq!(report.count, 1);
+        assert_eq!(report.apps.len(), 1);
+        assert_eq!(report.apps[0].name, "本机");
+        assert_eq!(report.apps[0].value, [3, 10]);
+        assert_eq!(report.selected_sum, [3, 10]);
+        assert_eq!(report.sums[3], [3, 10]);
+        assert_eq!(report.hosts, vec![("example.org".into(), [3, 10])]);
+        assert!(!report.apps[0].branch);
+        let blank = view.report(&Rows::new());
+        assert_eq!(blank.apps.len(), 1);
+        assert_eq!(blank.apps[0].value, [0, 0]);
+        view.set_local_only(false);
+        let live = view.report(&rows);
+        assert_eq!(live.count, original.count);
+        assert_eq!(live.sums, original.sums);
+        assert!(live
+            .apps
+            .iter()
+            .any(|a| a.name == "来源未知" && a.value == [2, 1]));
+    }
+
+    #[test]
+    fn switching_to_flclash_local_stats_releases_remote_filter() {
+        let mut view = View {
+            panel: Panel::Services,
+            route: 3,
+            device_filter: Some("192.0.2.10".into()),
+            ..View::default()
+        };
+        let rows = devices();
+        assert_eq!(view.report(&rows).selected_sum, [7, 50]);
+        view.set_local_only(true);
+        assert!(view.device_filter.is_none());
+        let report = view.report(&rows);
+        assert!(report.device_choices.is_empty());
+        assert_eq!(report.selected_sum, [18, 68]);
+        view.switch(Panel::Devices);
+        assert_eq!(view.report(&rows).apps[0].name, "This PC");
+        view.switch(Panel::Services);
+        assert!(view.device_filter.is_none());
+        view.set_local_only(false);
+        assert!(!view.report(&rows).device_choices.is_empty());
+    }
+
     #[test]
     fn remote_total_is_not_a_third_device_or_local_app() {
         let _lang = crate::i18n::test_language(Language::Chinese);

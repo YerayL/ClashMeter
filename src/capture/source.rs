@@ -243,7 +243,7 @@ impl Active {
                 return Err(if config.stats == Some(true) {
                     Failure::FlOffline
                 } else {
-                    Failure::NoPort
+                    Failure::FlNoController
                 });
             }
             Reader::Stats(Usage::open(&path).map_err(|_| Failure::FlDatabase)?)

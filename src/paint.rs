@@ -459,8 +459,9 @@ impl Canvas<'_> {
             self.fill(l + 1, 218, r - 1, LIST, HEAD);
         }
         let services = panel == Panel::Services;
+        let local_devices = panel == Panel::Devices && a.view.local_only;
         let action = m.action();
-        if services {
+        if services && !a.view.local_only {
             self.round(28, 179, action.start - 2, 209, SURFACE, BORDER, 5);
             self.text(
                 &report.device_label,
@@ -476,6 +477,8 @@ impl Canvas<'_> {
         } else {
             let title = if panel == Panel::Devices {
                 tr("Device usage", "设备用量")
+            } else if services {
+                tr("Service usage", "服务用量")
             } else {
                 tr("App usage", "软件用量")
             };
@@ -498,20 +501,22 @@ impl Canvas<'_> {
             );
             self.fill(action.end, 187, action.end + 1, 201, BORDER);
         }
-        self.text(
-            panel.all(),
-            action.end + 3,
-            mid - 22,
-            TOP,
-            48,
-            0,
-            if a.view.selected.is_some() {
-                ACCENT
-            } else {
-                MUTED
-            },
-            R,
-        );
+        if !local_devices {
+            self.text(
+                panel.all(),
+                action.end + 3,
+                mid - 22,
+                TOP,
+                48,
+                0,
+                if a.view.selected.is_some() {
+                    ACCENT
+                } else {
+                    MUTED
+                },
+                R,
+            );
+        }
         let [u, d] = report.selected_sum;
         let summary = format!(
             "↑ {}    ↓ {}    {} {}",
@@ -728,13 +733,53 @@ impl Canvas<'_> {
         }
         self.scroll(mid - 6, m, a.offset[0], report.apps.len());
         self.scroll(w - 18, m, a.offset[1], report.hosts.len());
+        if local_devices {
+            let y = LIST + STEP + 12;
+            self.fill(34, y, mid - 22, y + 1, BORDER);
+            self.text("\u{e946}", 34, 52, y + 11, 20, 7, MUTED, L);
+            self.text(
+                tr(
+                    "FlClash external controller is off.",
+                    "FlClash 外部控制器未开启",
+                ),
+                56,
+                mid - 18,
+                y + 11,
+                20,
+                0,
+                TEXT,
+                L,
+            );
+            self.text(
+                tr(
+                    "Per-device statistics are unavailable.",
+                    "暂不支持按设备统计。",
+                ),
+                56,
+                mid - 18,
+                y + 33,
+                19,
+                5,
+                MUTED,
+                L,
+            );
+        }
         if report.apps.is_empty() {
             let msg = if a.view.search.is_empty() {
                 tr("No data yet", "暂无数据")
             } else {
                 tr("No matches", "没有匹配项")
             };
-            self.text(msg, 20, mid - 7, LIST + 20, 35, 0, MUTED, DT_CENTER);
+            self.text(
+                msg,
+                20,
+                mid - 7,
+                if local_devices { LIST } else { LIST + 20 },
+                35,
+                0,
+                MUTED,
+                DT_CENTER,
+            );
         }
     }
 }

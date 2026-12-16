@@ -250,17 +250,32 @@ impl App {
             post(self.hwnd, SHOW, 0);
         }
         while let Ok(frame) = self.rx.try_recv() {
+            let local_only = match &frame {
+                Ok(s) => s.status == Status::FlStats,
+                Err(e) => matches!(
+                    e,
+                    capture::Failure::FlDisabled
+                        | capture::Failure::FlDatabase
+                        | capture::Failure::FlNoController
+                        | capture::Failure::FlOffline
+                ),
+            };
+            if self.view.local_only != local_only {
+                self.view.set_local_only(local_only);
+                self.offset = [0, 0];
+            }
+            if local_only && self.period == PERIODS[1] {
+                self.period = PERIODS[0].into();
+                self.view.selected = None;
+                self.offset = [0, 0];
+                self.dirty = true;
+            }
             match frame {
                 Ok(s) => {
                     self.dirty |= self.status != Some(Ok(s.status))
                         || self.period == PERIODS[1]
                         || !s.delta.is_empty()
                         || s.change != [0, 0];
-                    if s.status == Status::FlStats && self.period == PERIODS[1] {
-                        self.period = PERIODS[0].into();
-                        self.view.selected = None;
-                        self.offset = [0, 0];
-                    }
                     self.status = Some(Ok(s.status));
                     self.book.accept(s.live, s.delta, s.change);
                 }
@@ -299,6 +314,9 @@ impl App {
         }
     }
     fn pick(&mut self, index: usize, arrow: bool) {
+        if self.view.local_only && self.view.panel == Panel::Devices {
+            return;
+        }
         if let Some(r) = self.report.apps.get(index) {
             if arrow && r.branch && r.open && !self.view.search.is_empty() {
                 // Matches stay expanded while searching.
@@ -379,7 +397,10 @@ impl App {
             }
         } else if (170..218).contains(&y) && x < m.mid {
             match x {
-                _ if (28..m.action().start).contains(&x) && self.view.panel == Panel::Services => {
+                _ if (28..m.action().start).contains(&x)
+                    && self.view.panel == Panel::Services
+                    && !self.view.local_only =>
+                {
                     post(self.hwnd, MENU, SOURCES);
                 }
                 _ if x >= m.action().end && x < m.mid - 6 => {
@@ -496,6 +517,7 @@ impl App {
             // sampler takes its own baseline and never replays the other core.
             self.rx = sampler(prefs.client);
             self.status = None;
+            self.view.set_local_only(false);
             self.book.accept(Rows::new(), Rows::new(), [0, 0]);
             self.reset();
         }
@@ -752,7 +774,7 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
             item(100 + i, &name.replace('&', "&&"), *key == filter, true);
         }
     } else {
-        let stats_only = with_app(|a| a.status == Some(Ok(Status::FlStats))).unwrap_or(false);
+        let stats_only = with_app(|a| a.view.local_only).unwrap_or(false);
         for (i, &d) in PERIODS.iter().enumerate() {
             let needs_api = i == 1 && stats_only;
             let label = if needs_api {
@@ -797,6 +819,9 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
         if cmd >= 100 {
             if let Some((id, _)) = choices.get(cmd as usize - 100) {
                 with_app(|a| {
+                    if a.view.local_only {
+                        return;
+                    }
                     a.view.device_filter = id.clone();
                     a.reset();
                 });
