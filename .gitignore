@@ -1,0 +1,27 @@
+# User activity and settings, including the original portable layout
+*.sqlite*
+*.db*
+*.lock
+*.log
+settings.json*
+data/
+*.yaml
+*.yml
+.env*
+*.lnk
+# Python and build output
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.spec
+*.exe
+*.zip
+*.tmp
+*.bak
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
