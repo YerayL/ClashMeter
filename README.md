@@ -21,7 +21,7 @@
 
 ## Quick start
 
-1. Start Clash Verge Rev on Windows x64. ClashMeter automatically connects to Mihomo over a local TCP port or a Windows named pipe.
+1. Start **Clash Verge Rev** or **FlClash** on Windows x64. ClashMeter detects the client automatically. If both are installed, you can pick one under **Settings → Proxy client**.
 2. Save [ClashMeter.exe](https://github.com/YerayL/ClashMeter/releases/latest/download/ClashMeter.exe) in a permanent folder and double-click it. No installer, Rust toolchain, or Python runtime is required.
 3. Select **Proxy**, then **Apps**, **Devices**, or **Services**. Select a row on the left to see each destination's uploads, downloads, and share of the selected traffic.
 
@@ -64,13 +64,27 @@ In this example, `api.example.org` counts toward **Team workspace**. Traffic to 
 | Task | How |
 | --- | --- |
 | Search | Press `Ctrl+F` to search apps, services, device labels, IPs, or domains. Press `Esc` to clear. Search filters the lists and leaves the totals at the top unchanged. |
-| Review history | Use the top-right menu for today, the last 7 or 30 days, this month, a date with recorded traffic, or all records. |
+| Review history | The top-right menu keeps seven shortcuts. Select **Choose date…** to browse the calendar from your first record through today. Click a day or use the arrow keys and Enter. Esc cancels. |
 | Sort destinations | Click a column heading to sort by domain or IP, upload, download, total, or share. |
 | List browser directories separately | By default, directories appear under their browser. Enable **Settings → Show browser profiles separately** to show each directory alongside other apps. |
 | Keep tracking in the background | **Settings → Minimize to tray on close** is on by default. Click × to hide the window. Click the tray icon or launch the app again to reopen it. Right-click the icon and select **Exit** to save and stop tracking. |
 | Start at sign-in | Enable **Settings → Start at sign-in**. To keep the window hidden at launch, also enable **Start in tray**. Both are off by default. Use `ClashMeter.exe --background` for a single hidden launch. |
 
 ## FAQ
+
+<details>
+<summary><b>Which FlClash settings do I need?</b></summary>
+
+ClashMeter uses one data source at a time. Switching clients keeps your history and starts measuring changes from the new source's first sample.
+
+| FlClash mode | What ClashMeter can show |
+| --- | --- |
+| **General → Traffic usage** on, external controller off | With [FlClash v0.9.6](https://github.com/concord-net/FlClash/releases/tag/v0.9.6), ClashMeter reads new app and destination totals from the local usage database. Updates arrive in batches. Devices appear as **Unknown source**. Active connections and browser profile details are unavailable. |
+| **General → Inbound → External controller** on | Live connections, device IPs and browser profiles when available. Keep the controller on loopback and retain its secret. There is no need to enable LAN access or CORS. |
+
+ClashMeter checks the Windows folders `%APPDATA%\com.follow\clash` and `%APPDATA%\com.follow\flclash`. It reads the saved controller settings from `shared_preferences.json` or, for older configurations, `config.yaml`. Local statistics use read-only access to `usage.sqlite`. Existing FlClash history stays in FlClash.
+
+</details>
 
 <details>
 <summary><b>Why do the session and active connection totals differ?</b></summary>
@@ -84,7 +98,7 @@ Parent rows include their children. Apps, Devices, and Services show the same tr
 <details>
 <summary><b>Will the estimate match my provider's bill?</b></summary>
 
-ClashMeter normally reads a local [Mihomo connection snapshot](https://wiki.metacubex.one/api/#connections) every 0.5 seconds. It tracks changes by connection ID and start time, then checks the outbound route to separate proxy and direct traffic. A short connection or its final bytes can fall between samples. If Mihomo reports more bytes than ClashMeter can attribute to individual connections, the difference appears under **Other**. In the Services view, select **Other** to see that amount.
+In live mode, ClashMeter reads a local [connection snapshot](https://wiki.metacubex.one/api/#connections) every 0.5 seconds. It tracks changes by connection ID and start time, then checks the outbound route to separate proxy and direct traffic. A short connection or its final bytes can fall between samples. If the core reports more bytes than ClashMeter can attribute to individual connections, the difference appears under **Other**. In the Services view, select **Other** to see that amount.
 
 After a failed read, ClashMeter retries in about 3 seconds. It establishes a fresh baseline after a failure, a sampling gap longer than 8 seconds, or a counter reset.
 
@@ -104,14 +118,14 @@ To see traffic attributed to Gemini domains, select the **Gemini** row in Servic
 <details>
 <summary><b>Why is a device on my network missing?</b></summary>
 
-The device must use this PC's Clash proxy, and Mihomo must report its source IP. ClashMeter does not scan the network. Loopback and local interface addresses count as **This PC**. A device that changes IPs or uses both IPv4 and IPv6 may appear more than once. Devices sharing an IP appear together. Labels follow IPs, so check them after address changes.
+The device must use this PC's Clash proxy, and the local controller must report its source IP. ClashMeter does not scan the network. Loopback and local interface addresses count as **This PC**. A device that changes IPs or uses both IPv4 and IPv6 may appear more than once. Devices sharing an IP appear together. Labels follow IPs, so check them after address changes.
 
 **Unknown source** means ClashMeter could not identify the device. The **Legacy records** group contains traffic saved before device tracking was available.
 
 </details>
 
 <details>
-<summary><b>What should I check if ClashMeter cannot connect?</b></summary>
+<summary><b>What should I check if ClashMeter cannot connect to Clash Verge Rev?</b></summary>
 
 If you see **Clash port not found**, exit the old version from the tray and [upgrade ClashMeter](https://github.com/YerayL/ClashMeter/releases/latest). Starting with v0.5.1, ClashMeter supports the local named pipes used by Clash Verge Rev v2.6.0 in both normal and service mode. You can leave **Allow LAN** and the TCP controller off.
 

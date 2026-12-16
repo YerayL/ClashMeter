@@ -21,7 +21,7 @@
 
 ## 快速上手
 
-1. 在 Windows x64 上启动 Clash Verge Rev。ClashMeter 会自动通过本机 TCP 端口或 Windows 命名管道连接 Mihomo。
+1. 在 Windows x64 上启动 **Clash Verge Rev** 或 **FlClash**。ClashMeter 默认自动识别。如果同时安装了两个客户端，可在「设置 → 代理客户端」中指定一个。
 2. 将 [ClashMeter.exe](https://github.com/YerayL/ClashMeter/releases/latest/download/ClashMeter.exe) 放在常用目录，双击运行。无需安装，也无需单独安装 Rust 或 Python。
 3. 首次启动默认显示英文。选择 **Settings → Language → 简体中文** 切换到中文界面。
 4. 选「代理」，再选「软件」「设备」或「服务」。点选左侧一行，右侧会显示各个目标域名或 IP 的上传量、下载量和占比。
@@ -65,13 +65,27 @@ files.example.org = 文件同步
 | 操作 | 用法 |
 | --- | --- |
 | 查找 | 按 `Ctrl+F` 搜索软件、服务、设备备注、IP 或域名。按 `Esc` 清空。搜索只筛选列表，顶部合计保持不变。 |
-| 看历史 | 在右上角选择今天、近 7 天、近 30 天、本月、有记录的日期或全部记录。 |
+| 看历史 | 右上角菜单固定显示 7 个快捷选项。点击「选择日期…」打开日历，查看最早记录日至今天的任意一天。用鼠标点选，或按方向键选择后按 Enter 确认，Esc 取消。 |
 | 排序 | 点击右侧表头，按域名或 IP、上传、下载、合计或占比排序。 |
 | 分开显示浏览器目录 | 默认合并。打开「设置 → 分开显示浏览器独立目录」，各目录会与其他软件并列显示。 |
 | 后台统计 | 「设置 → 关闭窗口时隐藏到托盘」默认开启。点击 × 即可隐藏窗口，点击托盘图标或再次运行即可打开。右键点击托盘图标，选择「退出」会保存并停止统计。 |
 | 登录后自动统计 | 在设置中勾选「开机自启」。如果希望启动后直接进入托盘，再勾选「启动时隐藏到托盘」。两项默认关闭。也可单次运行 `ClashMeter.exe --background`。 |
 
 ## 常见问题
+
+<details>
+<summary><b>使用 FlClash 需要哪些设置？</b></summary>
+
+ClashMeter 同一时间只读取一个来源。切换客户端会保留历史记录，并从新来源的第一次采样开始计算增量。
+
+| FlClash 设置 | ClashMeter 可显示的内容 |
+| --- | --- |
+| 开启「常规 → 流量统计」，关闭外部控制器 | 在 [FlClash v0.9.6](https://github.com/concord-net/FlClash/releases/tag/v0.9.6) 中，可直接读取本地统计，按软件、域名和服务查看新增流量。数据分批更新，设备显示为「来源未知」，无法查看当前连接或区分浏览器独立目录。 |
+| 开启「常规 → 入站 → 外部控制器」 | 可查看当前连接，并在信息可用时区分设备 IP 和浏览器独立目录。保留本机回环地址和控制密钥即可，无需开启局域网访问或跨域访问。 |
+
+ClashMeter 检查 `%APPDATA%\com.follow\clash` 和 `%APPDATA%\com.follow\flclash`，从 `shared_preferences.json` 或旧版的 `config.yaml` 读取控制器设置。本地统计模式以只读方式打开 `usage.sqlite`，已有的 FlClash 历史不会导入 ClashMeter。
+
+</details>
 
 <details>
 <summary><b>为什么「本次统计」和「当前连接」数值不同？</b></summary>
@@ -85,7 +99,7 @@ files.example.org = 文件同步
 <details>
 <summary><b>能和订阅服务商的扣费对上吗？</b></summary>
 
-ClashMeter 正常运行时约每 0.5 秒读取一次本机 [Mihomo 连接快照](https://wiki.metacubex.one/api/#connections)，按连接 ID 和开始时间计算增量，再按出口区分代理和直连。短连接和断开前的最后一段流量可能漏采。内核记录的新增流量超出已分配流量的部分会计入「其他」，在「服务」视图中显示为「其它」。
+实时模式下，ClashMeter 约每 0.5 秒读取一次本机[连接快照](https://wiki.metacubex.one/api/#connections)，按连接 ID 和开始时间计算增量，再按出口区分代理和直连。短连接和断开前的最后一段流量可能漏采。内核记录的新增流量超出已分配流量的部分会计入「其他」，在「服务」视图中显示为「其它」。
 
 读取失败后，程序会在约 3 秒后重试。读取失败、采样间隔超过 8 秒或内核计数回退后，程序会以新的采样值为起点继续统计。
 
@@ -105,14 +119,14 @@ ClashMeter 正常运行时约每 0.5 秒读取一次本机 [Mihomo 连接快照]
 <details>
 <summary><b>为什么看不到某台局域网设备？</b></summary>
 
-这台设备需要通过本机 Clash 访问网络，并且 Mihomo 需要提供来源 IP。ClashMeter 不扫描局域网。本机回环和本机网络接口地址归入「本机」。同一设备更换 IP 或同时使用 IPv4 和 IPv6 时可能出现多行，多台设备共享一个来源 IP 时则会合并。备注跟随 IP，地址重新分配后请检查备注。
+这台设备需要通过本机 Clash 访问网络，并且本机控制器需要提供来源 IP。ClashMeter 不扫描局域网。本机回环和本机网络接口地址归入「本机」。同一设备更换 IP 或同时使用 IPv4 和 IPv6 时可能出现多行，多台设备共享一个来源 IP 时则会合并。备注跟随 IP，地址重新分配后请检查备注。
 
 「来源未知」表示本次无法识别来源。「历史未区分」保留旧版未记录来源的流量。
 
 </details>
 
 <details>
-<summary><b>连接不上 Clash 时应检查什么？</b></summary>
+<summary><b>连接不上 Clash Verge Rev 时应检查什么？</b></summary>
 
 如果看到「未找到 Clash 本机控制端口」，请先从托盘退出旧版并[升级 ClashMeter](https://github.com/YerayL/ClashMeter/releases/latest)。从 v0.5.1 起，ClashMeter 支持 Clash Verge Rev v2.6.0 普通模式和服务模式下的本机命名管道。使用管道时，无需开启「允许局域网连接」或 TCP 外部控制。
 

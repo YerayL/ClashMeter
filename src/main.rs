@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 
 mod aliases;
+mod calendar;
 mod capture;
 mod i18n;
 mod icons;
@@ -15,6 +16,7 @@ mod services;
 mod storage;
 mod tray;
 
+use capture::{Client, Status};
 use i18n::{tr, Language};
 use paint::{scale, units, Fonts, Layout, LIST, STEP};
 use report::{Panel, Report, View, PERIODS};
@@ -59,8 +61,12 @@ const EDIT_RULES: u32 = WM_APP + 57;
 const SETTINGS: usize = 1;
 const DATES: usize = 2;
 const SOURCES: usize = 3;
+const PICK_DATE: usize = 100 + PERIODS.len();
 const SET_ENGLISH: usize = 9;
 const SET_CHINESE: usize = 10;
+const SET_AUTO: usize = 11;
+const SET_VERGE: usize = 12;
+const SET_FLCLASH: usize = 13;
 const TIMER: usize = 7;
 
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -84,14 +90,18 @@ fn alert(hwnd: HWND, s: &str) {
     }
 }
 
-fn sampler() -> mpsc::Receiver<Frame> {
+fn sampler(client: Client) -> mpsc::Receiver<Frame> {
     let (tx, rx) = mpsc::sync_channel(8);
     thread::spawn(move || {
-        let mut cap = capture::Capture::new();
+        let mut cap = capture::Capture::new(client);
         loop {
             let start = Instant::now();
             let result = cap.poll();
-            let delay = Duration::from_millis(if result.is_ok() { 500 } else { 3000 });
+            let delay = Duration::from_millis(match &result {
+                Ok(s) if s.status == Status::FlStats => 1500,
+                Ok(_) => 500,
+                Err(_) => 3000,
+            });
             if tx.send(result).is_err() {
                 break;
             }
@@ -120,7 +130,7 @@ struct App {
     book: Book,
     rx: mpsc::Receiver<Frame>,
     last_save: Instant,
-    status: Option<Result<usize, capture::Failure>>,
+    status: Option<Result<Status, capture::Failure>>,
     error: Option<HistoryError>,
     period: String,
     view: View,
@@ -145,7 +155,15 @@ impl App {
         match self.status {
             None => tr("Connecting…", "正在连接").into(),
             Some(Err(e)) => e.label(),
-            Some(Ok(count)) => {
+            Some(Ok(Status::FlStats)) => tr("FlClash · Stats", "FlClash · 本地统计").into(),
+            Some(Ok(Status::FlLive(count))) => {
+                if self.layout.w < 980 {
+                    format!("FlClash · {count}")
+                } else {
+                    format!("FlClash · {count} {}", tr("active", "条活动连接"))
+                }
+            }
+            Some(Ok(Status::Verge(count))) => {
                 let en = if self.layout.w < 980 {
                     "active"
                 } else if count == 1 {
@@ -234,11 +252,16 @@ impl App {
         while let Ok(frame) = self.rx.try_recv() {
             match frame {
                 Ok(s) => {
-                    self.dirty |= self.status != Some(Ok(s.count))
+                    self.dirty |= self.status != Some(Ok(s.status))
                         || self.period == PERIODS[1]
                         || !s.delta.is_empty()
                         || s.change != [0, 0];
-                    self.status = Some(Ok(s.count));
+                    if s.status == Status::FlStats && self.period == PERIODS[1] {
+                        self.period = PERIODS[0].into();
+                        self.view.selected = None;
+                        self.offset = [0, 0];
+                    }
+                    self.status = Some(Ok(s.status));
                     self.book.accept(s.live, s.delta, s.change);
                 }
                 Err(e) => {
@@ -429,14 +452,7 @@ impl App {
             self.offset[0] = i + 1 - self.layout.pagesize;
         }
     }
-    fn choose(&mut self, command: usize, dates: &[String]) -> Result<(), String> {
-        if command >= 100 {
-            if let Some(period) = dates.get(command - 100) {
-                self.period = period.clone();
-                self.change_scope();
-            }
-            return Ok(());
-        }
+    fn choose(&mut self, command: usize) -> Result<(), String> {
         let mut prefs = self.prefs;
         match command {
             1 => prefs.split_profiles = !prefs.split_profiles,
@@ -466,12 +482,23 @@ impl App {
             }
             SET_ENGLISH => prefs.language = Language::English,
             SET_CHINESE => prefs.language = Language::Chinese,
+            SET_AUTO => prefs.client = Client::Auto,
+            SET_VERGE => prefs.client = Client::Verge,
+            SET_FLCLASH => prefs.client = Client::FlClash,
             _ => return Ok(()),
         }
         if prefs == self.prefs {
             return Ok(());
         }
         prefs.save(&self.dir)?;
+        if prefs.client != self.prefs.client {
+            // Drop the old receiver, including any in-flight snapshots. The new
+            // sampler takes its own baseline and never replays the other core.
+            self.rx = sampler(prefs.client);
+            self.status = None;
+            self.book.accept(Rows::new(), Rows::new(), [0, 0]);
+            self.reset();
+        }
         self.prefs = prefs;
         if matches!(command, SET_ENGLISH | SET_CHINESE) {
             prefs.language.apply();
@@ -611,17 +638,12 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 // Native menus and modal dialogs pump messages. Never keep a mutable
 // application borrow while tracking a menu, showing a dialog or exiting.
 unsafe fn popup(hwnd: HWND, kind: usize) {
-    let Some((prefs, m, dpi, tray, mut dates, period, choices, filter)) = with_app(|a| {
+    let Some((prefs, m, dpi, tray, period, choices, filter)) = with_app(|a| {
         (
             a.prefs,
             a.layout,
             a.dpi,
             a.tray.active(),
-            if kind == DATES {
-                a.book.dates()
-            } else {
-                Vec::new()
-            },
             a.period.clone(),
             a.report.device_choices.clone(),
             a.view.device_filter.clone(),
@@ -665,6 +687,30 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
                 DestroyMenu(languages);
             }
         }
+        let clients = CreatePopupMenu();
+        if !clients.is_null() {
+            for (id, client, name) in [
+                (SET_AUTO, Client::Auto, tr("Auto-detect", "自动识别")),
+                (SET_VERGE, Client::Verge, "Clash Verge Rev"),
+                (SET_FLCLASH, Client::FlClash, "FlClash"),
+            ] {
+                let flags = if prefs.client == client {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(clients, flags, id, wide(name).as_ptr());
+            }
+            if AppendMenuW(
+                menu,
+                MF_POPUP,
+                clients as usize,
+                wide(tr("Proxy client", "代理客户端")).as_ptr(),
+            ) == 0
+            {
+                DestroyMenu(clients);
+            }
+        }
         item(8, tr("Service rules…", "服务规则…"), false, true);
         item(
             1,
@@ -706,13 +752,26 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
             item(100 + i, &name.replace('&', "&&"), *key == filter, true);
         }
     } else {
-        dates.splice(0..0, PERIODS.iter().map(|p| p.to_string()));
-        for (i, d) in dates.iter().enumerate() {
-            if i == PERIODS.len() {
-                separator();
-            }
-            item(100 + i, report::period_label(d), *d == period, true);
+        let stats_only = with_app(|a| a.status == Some(Ok(Status::FlStats))).unwrap_or(false);
+        for (i, &d) in PERIODS.iter().enumerate() {
+            let needs_api = i == 1 && stats_only;
+            let label = if needs_api {
+                tr(
+                    "Active connections (requires API)",
+                    "当前连接（需开启外部控制器）",
+                )
+            } else {
+                report::period_label(d)
+            };
+            item(100 + i, label, d == period, !needs_api);
         }
+        separator();
+        item(
+            PICK_DATE,
+            tr("Choose date…", "选择日期…"),
+            !PERIODS.contains(&period.as_str()),
+            true,
+        );
     }
     let (x, y, align) = match kind {
         SOURCES => (28, 212, TPM_LEFTALIGN),
@@ -743,8 +802,25 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
                 });
             }
         }
+    } else if kind == DATES {
+        if cmd as usize == PICK_DATE {
+            if let Some(first) = with_app(|a| a.book.first_day()) {
+                if let Err(e) =
+                    first.and_then(|day| calendar::show(hwnd, pt, &period, day.as_deref()))
+                {
+                    alert(hwnd, &e);
+                }
+            }
+        } else if cmd >= 100 {
+            if let Some(&day) = PERIODS.get(cmd as usize - 100) {
+                with_app(|a| {
+                    a.period = day.to_owned();
+                    a.change_scope();
+                });
+            }
+        }
     } else if cmd != 0 {
-        if let Some(Err(e)) = with_app(|a| a.choose(cmd as usize, &dates)) {
+        if let Some(Err(e)) = with_app(|a| a.choose(cmd as usize)) {
             alert(hwnd, &e);
         }
     }
@@ -999,7 +1075,7 @@ unsafe fn run() -> Result<(), String> {
         dir,
         prefs,
         book,
-        rx: sampler(),
+        rx: sampler(prefs.client),
         last_save: Instant::now(),
         status: None,
         error: None,

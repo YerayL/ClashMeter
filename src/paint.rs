@@ -160,7 +160,13 @@ impl Layout {
     }
     pub fn edit(&self) -> (i32, i32) {
         let r = self.dates().start - 10;
-        ((r - 235).max(tab(2).end + 126), r)
+        // Leave room for the client and its capture mode at minimum width.
+        let status = if Language::current() == Language::Chinese {
+            144
+        } else {
+            126
+        };
+        ((r - 235).max(tab(2).end + status), r)
     }
 }
 

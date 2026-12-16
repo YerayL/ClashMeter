@@ -1,18 +1,18 @@
-//! Read-only local Mihomo client and per-connection incremental accounting.
+//! Local Clash-compatible controllers and per-connection incremental accounting.
+mod source;
 use crate::{
     pipe::LocalPipe,
     profiles::{browser_exe, is_browser, Profiles},
     Rows,
 };
 use serde_json::Value;
+pub use source::{Capture, Client};
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
-    fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::PathBuf,
     ptr::{null, null_mut},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     NetworkManagement::IpHelper::{
@@ -39,6 +39,9 @@ pub enum Failure {
     PipeDenied,
     BadPipe,
     NoConfig,
+    FlDisabled,
+    FlDatabase,
+    FlOffline,
     ReadConfig,
     BadKey,
     Http(u32),
@@ -59,11 +62,11 @@ impl Failure {
             Self::PipeOffline => tr("Waiting for Clash pipe", "等待 Clash 本机管道连接"),
             Self::PipeDenied => tr("Clash pipe access denied", "无权访问 Clash 本机管道"),
             Self::BadPipe => tr("Invalid local Clash pipe", "Clash 本机管道地址无效"),
-            Self::NoConfig => tr("Clash Verge config not found", "未找到 Clash Verge 配置"),
-            Self::ReadConfig => tr(
-                "Cannot read Clash Verge config",
-                "无法读取 Clash Verge 配置",
-            ),
+            Self::NoConfig => tr("Client config not found", "未找到客户端配置"),
+            Self::ReadConfig => tr("Cannot read client config", "无法读取客户端配置"),
+            Self::FlDisabled => tr("Enable FlClash statistics", "请开启 FlClash 流量统计"),
+            Self::FlDatabase => tr("Cannot read FlClash stats", "无法读取 FlClash 统计"),
+            Self::FlOffline => tr("Waiting for FlClash", "等待 FlClash 连接"),
             Self::BadKey => tr("Invalid Clash secret", "Clash 控制密钥格式异常"),
             Self::Http(code) => {
                 return format!("{} HTTP {code}", tr("Controller returned", "控制接口返回"))
@@ -73,62 +76,18 @@ impl Failure {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Verge(usize),
+    FlLive(usize),
+    FlStats,
+}
+
 pub struct Sample {
     pub live: Rows,
     pub delta: Rows,
     pub change: [u64; 2],
-    pub count: usize,
-}
-
-#[derive(Default)]
-pub struct Capture {
-    client: Option<LocalClash>,
-    profiles: Profiles,
-    engine: Counter,
-    last: Option<Instant>,
-}
-
-impl Capture {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn poll(&mut self) -> Result<Sample, Failure> {
-        if self
-            .last
-            .is_some_and(|t| t.elapsed() > Duration::from_secs(8))
-        {
-            self.engine = Counter::default();
-        }
-        let result = self.read();
-        if result.is_err() {
-            self.client = None;
-            self.engine = Counter::default();
-        } else {
-            self.last = Some(Instant::now());
-        }
-        result
-    }
-
-    fn read(&mut self) -> Result<Sample, Failure> {
-        let root = std::env::var_os("APPDATA").ok_or(Failure::NoConfig)?;
-        let path = PathBuf::from(root)
-            .join("io.github.clash-verge-rev.clash-verge-rev")
-            .join("clash-verge.yaml");
-        let stamp = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .map_err(|_| Failure::NoConfig)?;
-        if self.client.as_ref().map(|c| c.stamp) != Some(stamp) {
-            let yaml = fs::read_to_string(path).map_err(|_| Failure::ReadConfig)?;
-            self.client = Some(LocalClash::new(&yaml, stamp)?);
-        }
-        let client = self.client.as_mut().ok_or(Failure::Offline)?;
-        client.refresh()?;
-        let payload = client.get("/connections")?;
-        self.engine.interfaces.update(&payload);
-        let owners = socket_owners(&self.engine.needed(&payload), &mut self.profiles);
-        self.engine.step(&payload, &client.types, &owners)
-    }
+    pub status: Status,
 }
 
 // Read only top-level controller fields, never the subscription or node list.
@@ -165,8 +124,26 @@ fn field(yaml: &str, key: &str) -> Option<String> {
     Some(raw[..end].trim().to_owned())
 }
 
-fn controller(yaml: &str) -> Result<(&'static str, u16, String), Failure> {
-    let address = field(yaml, "external-controller").ok_or(Failure::NoPort)?;
+#[derive(Default)]
+struct Config {
+    address: String,
+    pipe: String,
+    secret: String,
+    stats: Option<bool>,
+}
+impl Config {
+    fn yaml(text: &str) -> Self {
+        Self {
+            address: field(text, "external-controller").unwrap_or_default(),
+            pipe: field(text, "external-controller-pipe").unwrap_or_default(),
+            secret: field(text, "secret").unwrap_or_default(),
+            stats: None,
+        }
+    }
+}
+
+fn controller(config: &Config) -> Result<(&'static str, u16, &str), Failure> {
+    let address = &config.address;
     let (host, port) = address.trim().rsplit_once(':').ok_or(Failure::NoPort)?;
     let host = match host {
         "" | "127.0.0.1" | "0.0.0.0" => "127.0.0.1",
@@ -179,7 +156,7 @@ fn controller(yaml: &str) -> Result<(&'static str, u16, String), Failure> {
         .ok()
         .filter(|v| *v > 0)
         .ok_or(Failure::NoPort)?;
-    let secret = field(yaml, "secret").unwrap_or_default();
+    let secret = &config.secret;
     if secret.chars().any(char::is_control) {
         return Err(Failure::BadKey);
     }
@@ -354,17 +331,16 @@ impl ControllerHttp {
 struct LocalClash {
     http: Option<ControllerHttp>,
     pipe: Option<LocalPipe>,
-    stamp: SystemTime,
     refreshed: Option<Instant>,
     types: Types,
 }
 
 impl LocalClash {
-    fn new(yaml: &str, stamp: SystemTime) -> Result<Self, Failure> {
-        let path = field(yaml, "external-controller-pipe").unwrap_or_default();
-        let pipe = LocalPipe::parse(&path);
-        let http = match controller(yaml) {
-            Ok((host, port, secret)) => Some(ControllerHttp::new(host, port, &secret)?),
+    fn new(config: &Config) -> Result<Self, Failure> {
+        let path = &config.pipe;
+        let pipe = LocalPipe::parse(path);
+        let http = match controller(config) {
+            Ok((host, port, secret)) => Some(ControllerHttp::new(host, port, secret)?),
             Err(Failure::NoPort) if pipe.is_some() => None,
             Err(Failure::NoPort) if !path.is_empty() => return Err(Failure::BadPipe),
             Err(error) => return Err(error),
@@ -372,7 +348,6 @@ impl LocalClash {
         Ok(Self {
             http,
             pipe,
-            stamp,
             refreshed: None,
             types: Types::new(),
         })
@@ -646,7 +621,7 @@ fn route(conn: &Value, types: &Types) -> &'static str {
         "anytls" | "vmess" | "vless" | "trojan" | "ss" | "ssr" | "shadowsocks" | "shadowsocksr"
         | "snell" | "socks5" | "http" | "https" | "hysteria" | "hysteria2" | "wireguard"
         | "tuic" | "ssh" | "mieru" | "masque" | "trusttunnel" | "sudoku" | "shadowquic"
-        | "tailscale" => "代理",
+        | "tailscale" | "naive" | "naiveproxy" | "openvpn" | "gost" => "代理",
         _ => "未知",
     }
 }
@@ -667,7 +642,10 @@ fn process(md: &Value) -> &str {
 }
 
 fn destination(md: &Value) -> String {
-    let raw = nonempty(md, &["host", "sniffHost", "destinationIP"]);
+    clean_host(nonempty(md, &["host", "sniffHost", "destinationIP"]))
+}
+
+pub(crate) fn clean_host(raw: &str) -> String {
     let raw = raw.split_once("://").map_or(raw, |(_, v)| v);
     let domain = raw
         .split(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
@@ -693,6 +671,7 @@ struct Previous {
 
 #[derive(Default)]
 struct Counter {
+    client: Client,
     previous: HashMap<String, Previous>,
     last: Option<[u64; 2]>,
     interfaces: Interfaces,
@@ -823,7 +802,11 @@ impl Counter {
             live,
             delta,
             change,
-            count: conns.len(),
+            status: if self.client == Client::FlClash {
+                Status::FlLive(conns.len())
+            } else {
+                Status::Verge(conns.len())
+            },
         })
     }
 }
@@ -832,6 +815,11 @@ impl Counter {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn controller(yaml: &str) -> Result<(&'static str, u16, String), Failure> {
+        let config = Config::yaml(yaml);
+        super::controller(&config).map(|(host, port, secret)| (host, port, secret.to_owned()))
+    }
 
     fn payload(up: u64, down: u64) -> Value {
         json!({
@@ -870,7 +858,7 @@ mod tests {
             "\u{feff}external-controller-pipe: '\\\\.\\pipe\\verge-mihomo' # local",
             r#"external-controller-pipe: "\\\\.\\pipe\\verge-mihomo""#,
         ] {
-            let client = LocalClash::new(yaml, SystemTime::UNIX_EPOCH).unwrap();
+            let client = LocalClash::new(&Config::yaml(yaml)).unwrap();
             assert!(client.pipe.is_some() && client.http.is_none());
         }
         for yaml in [
@@ -879,7 +867,7 @@ mod tests {
             "  external-controller-pipe: \\\\.\\pipe\\fake",
             "external-controller-pipe: \\\\host\\pipe\\remote",
         ] {
-            assert!(LocalClash::new(yaml, SystemTime::UNIX_EPOCH).is_err());
+            assert!(LocalClash::new(&Config::yaml(yaml)).is_err());
         }
         assert_eq!(
             controller("external-controller: ':9097'").unwrap(),
@@ -891,10 +879,12 @@ mod tests {
     fn route_and_destination_privacy() {
         let types = Types::from([
             ("node".into(), "AnyTLS".into()),
+            ("concord".into(), "NaiveProxy".into()),
             ("local".into(), "Direct".into()),
         ]);
         for (name, expected) in [
             ("node", "代理"),
+            ("concord", "代理"),
             ("DIRECT", "直连"),
             ("local", "直连"),
             ("REJECT", "其他"),
@@ -1111,7 +1101,7 @@ mod tests {
         let sample = c
             .step(&data, &types, &Owners::from([(ep, label.into())]))
             .unwrap();
-        assert_eq!(sample.count, 1);
+        assert_eq!(sample.status, Status::Verge(1));
         assert_eq!(sample.live[&key], [10, 20]);
         assert_eq!(sample.change, [0, 0]);
         assert!(sample.delta.is_empty());

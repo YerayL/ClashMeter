@@ -1,8 +1,10 @@
 //! Windows-local history, preferences, and opt-in launch at sign-in.
+use crate::capture::Client;
 use crate::i18n::{tr, Language};
+pub(crate) mod flclash;
 use crate::Rows;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::{fs, io, ptr};
@@ -34,7 +36,13 @@ const SELECT: &str = "SELECT route,app,host,device,SUM(up),SUM(down) FROM (
         UNION ALL
         SELECT route,app,host,device,up,down FROM usage_by_device WHERE day BETWEEN ?1 AND ?2
     ) GROUP BY route,app,host,device";
-const DATES: &str = "SELECT day FROM usage UNION SELECT day FROM usage_by_device";
+// Each MIN(day) can use the first entry in its primary-key index. Opening the
+// calendar never enumerates all of the saved traffic or all historical dates.
+const FIRST_DAY: &str = "SELECT day FROM (
+        SELECT MIN(day) AS day FROM usage
+        UNION ALL
+        SELECT MIN(day) AS day FROM usage_by_device
+    ) WHERE day IS NOT NULL ORDER BY day LIMIT 1";
 const UPSERT: &str = "INSERT INTO usage_by_device(day,route,app,host,device,up,down)
     VALUES(?,?,?,?,?,?,?)
     ON CONFLICT(day,route,app,host,device) DO UPDATE SET
@@ -140,6 +148,13 @@ impl Drop for Database {
 
 impl Database {
     fn open(path: &Path) -> Result<Self> {
+        let db = Self::connect(path, 6, 1500)?; // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        db.run(LEGACY_SCHEMA)?;
+        db.run(DEVICE_SCHEMA)?;
+        Ok(db)
+    }
+
+    fn connect(path: &Path, flags: c_int, timeout: c_int) -> Result<Self> {
         let file = CString::new(
             path.to_str()
                 .ok_or(tr("Invalid database path", "数据库路径无效"))?,
@@ -147,16 +162,14 @@ impl Database {
         .map_err(|_| tr("Invalid database path", "数据库路径无效"))?;
         let mut handle = ptr::null_mut();
         let api = Sqlite::load()?;
-        // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-        let status = unsafe { (api.sqlite3_open_v2)(file.as_ptr(), &mut handle, 6, ptr::null()) };
+        let status =
+            unsafe { (api.sqlite3_open_v2)(file.as_ptr(), &mut handle, flags, ptr::null()) };
         if handle.is_null() {
             return Err(tr("Could not open the local database", "无法打开本地数据库").into());
         }
         let db = Self { handle, api };
         db.check(status)?;
-        db.check(unsafe { (db.api.sqlite3_busy_timeout)(handle, 1500) })?;
-        db.run(LEGACY_SCHEMA)?;
-        db.run(DEVICE_SCHEMA)?;
+        db.check(unsafe { (db.api.sqlite3_busy_timeout)(handle, timeout) })?;
         Ok(db)
     }
 
@@ -431,16 +444,18 @@ impl Book {
         Ok(with_gap(rows))
     }
 
-    pub fn dates(&self) -> Vec<String> {
-        let mut days: BTreeSet<_> = self.pending.keys().cloned().collect();
-        if let Ok(stmt) = self.db.prepare(DATES) {
-            while let Ok(true) = stmt.next() {
-                if let Ok(value) = stmt.string(0) {
-                    days.insert(value);
-                }
-            }
-        }
-        days.into_iter().rev().collect()
+    pub fn first_day(&self) -> Result<Option<String>> {
+        let stmt = self.db.prepare(FIRST_DAY)?;
+        let stored = if stmt.next()? {
+            Some(stmt.string(0)?)
+        } else {
+            None
+        };
+        Ok(stored
+            .iter()
+            .chain(self.pending.keys().next())
+            .min()
+            .cloned())
     }
 
     pub fn flush(&mut self) -> Result<()> {
@@ -456,6 +471,7 @@ impl Book {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub language: Language,
+    pub client: Client,
     pub split_profiles: bool,
     pub close_to_tray: bool,
     pub start_hidden: bool,
@@ -465,6 +481,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: Language::default(),
+            client: Client::Auto,
             split_profiles: false,
             close_to_tray: true,
             start_hidden: false,
@@ -481,6 +498,7 @@ impl Settings {
         let defaults = Self::default();
         Self {
             language: Language::from_code(json["language"].as_str()),
+            client: Client::from_code(json["client"].as_str()),
             split_profiles: json["split_profiles"]
                 .as_bool()
                 .unwrap_or(defaults.split_profiles),
@@ -496,6 +514,7 @@ impl Settings {
     pub fn save(&self, dir: &Path) -> Result<()> {
         let data = json!({
             "language": self.language.code(),
+            "client": self.client.code(),
             "split_profiles": self.split_profiles,
             "close_to_tray": self.close_to_tray,
             "start_hidden": self.start_hidden,
@@ -736,12 +755,12 @@ mod tests {
         let gap = gap_key();
         book.accept(rows.clone(), Rows::new(), [0, 0]);
         assert_eq!(book.get("当前连接").unwrap(), rows);
-        assert!(book.dates().is_empty());
+        assert_eq!(book.first_day().unwrap(), None);
         book.accept(Rows::new(), rows.clone(), [2, 6]);
         assert_eq!(book.get("本次统计").unwrap()[&gap], [0, 2]);
         let first = book.get("今天").unwrap();
         assert_eq!(first[&example()], [3, 4]);
-        assert_eq!(book.dates(), [Date::today().iso()]);
+        assert_eq!(book.first_day().unwrap(), Some(Date::today().iso()));
         book.flush().unwrap();
         assert_eq!(book.get("今天").unwrap(), first);
         book.accept(Rows::new(), rows, [6, 7]);
@@ -763,6 +782,22 @@ mod tests {
         ] {
             assert_eq!(reopened.get(period).unwrap(), combined);
         }
+    }
+
+    #[test]
+    fn calendar_bounds_include_device_history_and_pending_days() {
+        let dir = TempDir::new("calendar");
+        let mut book = Book::open(&dir.0).unwrap();
+        book.db
+            .run("INSERT INTO usage VALUES('2025-04-01','代理','a','b',1,2)")
+            .unwrap();
+        let row = Rows::from([(example(), [11, 23])]);
+        book.pending.insert("2024-02-29".into(), row.clone());
+        assert_eq!(book.first_day().unwrap().as_deref(), Some("2024-02-29"));
+        book.flush().unwrap();
+        assert_eq!(book.first_day().unwrap().as_deref(), Some("2024-02-29"));
+        assert_eq!(book.get("2024-02-29").unwrap(), row);
+        assert!(book.get("2024-03-01").unwrap().is_empty());
     }
 
     #[test]
@@ -835,16 +870,15 @@ mod tests {
             (on("unknown"), [6, 8]),
             (gap_key(), [26, 58]),
         ]);
-        let days = ["2000-01-03", "2000-01-02", "2000-01-01"];
         assert_eq!(book.get("2000-01-02").unwrap(), mixed);
         assert_eq!(book.get("全部记录").unwrap(), all);
-        assert_eq!(book.dates(), days);
+        assert_eq!(book.first_day().unwrap().as_deref(), Some("2000-01-01"));
         book.flush().unwrap();
         assert_eq!(book.get("全部记录").unwrap(), all);
         drop(book);
 
         let mut reopened = Book::open(&dir.0).unwrap();
-        assert_eq!(reopened.dates(), days);
+        assert_eq!(reopened.first_day().unwrap().as_deref(), Some("2000-01-01"));
         assert_eq!(reopened.get("2000-01-01").unwrap(), old);
         assert_eq!(reopened.get("2000-01-02").unwrap(), mixed);
         assert_eq!(reopened.get("全部记录").unwrap(), all);
