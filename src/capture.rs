@@ -1,5 +1,6 @@
-//! Read-only loopback Mihomo client and per-connection incremental accounting.
+//! Read-only local Mihomo client and per-connection incremental accounting.
 use crate::{
+    pipe::LocalPipe,
     profiles::{browser_exe, is_browser, Profiles},
     Rows,
 };
@@ -34,6 +35,9 @@ pub enum Failure {
     Offline,
     Invalid,
     NoPort,
+    PipeOffline,
+    PipeDenied,
+    BadPipe,
     NoConfig,
     ReadConfig,
     BadKey,
@@ -48,7 +52,13 @@ impl Failure {
         match self {
             Self::Offline => tr("Waiting for Clash", "等待 Clash 内核连接"),
             Self::Invalid => tr("Invalid Clash response", "Clash 返回的数据格式异常"),
-            Self::NoPort => tr("Clash port not found", "未找到 Clash 本机控制端口"),
+            Self::NoPort => tr(
+                "Enable local control in Clash",
+                "请在 Clash 开启本机外部控制",
+            ),
+            Self::PipeOffline => tr("Waiting for Clash pipe", "等待 Clash 本机管道连接"),
+            Self::PipeDenied => tr("Clash pipe access denied", "无权访问 Clash 本机管道"),
+            Self::BadPipe => tr("Invalid local Clash pipe", "Clash 本机管道地址无效"),
             Self::NoConfig => tr("Clash Verge config not found", "未找到 Clash Verge 配置"),
             Self::ReadConfig => tr(
                 "Cannot read Clash Verge config",
@@ -101,7 +111,7 @@ impl Capture {
     }
 
     fn read(&mut self) -> Result<Sample, Failure> {
-        let root = std::env::var_os("APPDATA").ok_or(Failure::NoPort)?;
+        let root = std::env::var_os("APPDATA").ok_or(Failure::NoConfig)?;
         let path = PathBuf::from(root)
             .join("io.github.clash-verge-rev.clash-verge-rev")
             .join("clash-verge.yaml");
@@ -121,7 +131,7 @@ impl Capture {
     }
 }
 
-// Read just the two top-level scalars we need, never the subscription or node list.
+// Read only top-level controller fields, never the subscription or node list.
 fn field(yaml: &str, key: &str) -> Option<String> {
     let raw = yaml
         .trim_start_matches('\u{feff}')
@@ -157,9 +167,10 @@ fn field(yaml: &str, key: &str) -> Option<String> {
 
 fn controller(yaml: &str) -> Result<(&'static str, u16, String), Failure> {
     let address = field(yaml, "external-controller").ok_or(Failure::NoPort)?;
-    let (host, port) = address.rsplit_once(':').ok_or(Failure::NoPort)?;
+    let (host, port) = address.trim().rsplit_once(':').ok_or(Failure::NoPort)?;
     let host = match host {
-        "127.0.0.1" | "localhost" | "0.0.0.0" => "127.0.0.1",
+        "" | "127.0.0.1" | "0.0.0.0" => "127.0.0.1",
+        s if s.eq_ignore_ascii_case("localhost") => "127.0.0.1",
         "[::1]" | "[::]" => "[::1]",
         _ => return Err(Failure::NoPort),
     };
@@ -241,19 +252,15 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-struct LocalClash {
+struct ControllerHttp {
     // Field order closes the connection before its parent session.
     connection: Http,
     _session: Http,
     headers: Vec<u16>,
-    stamp: SystemTime,
-    refreshed: Option<Instant>,
-    types: Types,
 }
 
-impl LocalClash {
-    fn new(yaml: &str, stamp: SystemTime) -> Result<Self, Failure> {
-        let (host, port, secret) = controller(yaml)?;
+impl ControllerHttp {
+    fn new(host: &str, port: u16, secret: &str) -> Result<Self, Failure> {
         let headers = if secret.is_empty() {
             vec![0]
         } else {
@@ -271,13 +278,10 @@ impl LocalClash {
             connection,
             _session: session,
             headers,
-            stamp,
-            refreshed: None,
-            types: Types::new(),
         })
     }
 
-    fn get(&self, path: &str) -> Result<Value, Failure> {
+    fn get(&self, path: &str) -> Result<Vec<u8>, Failure> {
         let request = Http::new(unsafe {
             WinHttpOpenRequest(
                 self.connection.0,
@@ -343,6 +347,50 @@ impl LocalClash {
             }
             body.extend_from_slice(&buf[..read as usize]);
         }
+        Ok(body)
+    }
+}
+
+struct LocalClash {
+    http: Option<ControllerHttp>,
+    pipe: Option<LocalPipe>,
+    stamp: SystemTime,
+    refreshed: Option<Instant>,
+    types: Types,
+}
+
+impl LocalClash {
+    fn new(yaml: &str, stamp: SystemTime) -> Result<Self, Failure> {
+        let path = field(yaml, "external-controller-pipe").unwrap_or_default();
+        let pipe = LocalPipe::parse(&path);
+        let http = match controller(yaml) {
+            Ok((host, port, secret)) => Some(ControllerHttp::new(host, port, &secret)?),
+            Err(Failure::NoPort) if pipe.is_some() => None,
+            Err(Failure::NoPort) if !path.is_empty() => return Err(Failure::BadPipe),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            http,
+            pipe,
+            stamp,
+            refreshed: None,
+            types: Types::new(),
+        })
+    }
+
+    fn get(&mut self, path: &str) -> Result<Value, Failure> {
+        // A configured TCP listener may be disabled. Only switch transports
+        // when it is unreachable, never on a rejection or invalid response.
+        let body = match &self.http {
+            Some(client) => match (client.get(path), &mut self.pipe) {
+                (Err(Failure::Offline), Some(pipe)) => {
+                    self.http = None;
+                    pipe.get(path)?
+                }
+                (result, _) => result?,
+            },
+            None => self.pipe.as_mut().ok_or(Failure::NoPort)?.get(path)?,
+        };
         serde_json::from_slice(&body).map_err(|_| Failure::Invalid)
     }
 
@@ -812,6 +860,30 @@ mod tests {
                 .unwrap()
                 .2,
             "a'b"
+        );
+    }
+
+    #[test]
+    fn verge_pipe_only_configs() {
+        for yaml in [
+            "external-controller: ''\nexternal-controller-pipe: \\\\.\\pipe\\verge-mihomo-sidecar-release-fe01\nsecret: test",
+            "\u{feff}external-controller-pipe: '\\\\.\\pipe\\verge-mihomo' # local",
+            r#"external-controller-pipe: "\\\\.\\pipe\\verge-mihomo""#,
+        ] {
+            let client = LocalClash::new(yaml, SystemTime::UNIX_EPOCH).unwrap();
+            assert!(client.pipe.is_some() && client.http.is_none());
+        }
+        for yaml in [
+            "mixed-port: 7897\nexternal-controller: ''",
+            "external-controller: 0.0.0.0:0",
+            "  external-controller-pipe: \\\\.\\pipe\\fake",
+            "external-controller-pipe: \\\\host\\pipe\\remote",
+        ] {
+            assert!(LocalClash::new(yaml, SystemTime::UNIX_EPOCH).is_err());
+        }
+        assert_eq!(
+            controller("external-controller: ':9097'").unwrap(),
+            ("127.0.0.1", 9097, String::new())
         );
     }
 

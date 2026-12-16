@@ -6,6 +6,8 @@ mod capture;
 mod i18n;
 mod icons;
 mod paint;
+mod pipe;
+mod pipe_http;
 mod profiles;
 mod report;
 mod rule_editor;

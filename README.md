@@ -21,7 +21,7 @@
 
 ## Quick start
 
-1. Start Clash Verge Rev on Windows x64. ClashMeter reads the local Mihomo HTTP controller settings automatically.
+1. Start Clash Verge Rev on Windows x64. ClashMeter automatically connects to Mihomo over a local TCP port or a Windows named pipe.
 2. Save [ClashMeter.exe](https://github.com/YerayL/ClashMeter/releases/latest/download/ClashMeter.exe) in a permanent folder and double-click it. No installer, Rust toolchain, or Python runtime is required.
 3. Select **Proxy**, then **Apps**, **Devices**, or **Services**. Select a row on the left to see each destination's uploads, downloads, and share of the selected traffic.
 
@@ -113,7 +113,11 @@ The device must use this PC's Clash proxy, and Mihomo must report its source IP.
 <details>
 <summary><b>What should I check if ClashMeter cannot connect?</b></summary>
 
-Make sure Clash Verge Rev is running and `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml` specifies an accessible local HTTP controller. Named-pipe-only configurations are currently unsupported. ClashMeter leaves the Clash configuration unchanged.
+If you see **Clash port not found**, exit the old version from the tray and [upgrade ClashMeter](https://github.com/YerayL/ClashMeter/releases/latest). Starting with v0.5.1, ClashMeter supports the local named pipes used by Clash Verge Rev v2.6.0 in both normal and service mode. You can leave **Allow LAN** and the TCP controller off.
+
+- Start Clash Verge Rev under the same Windows account and check that its Connections page works. If ClashMeter is waiting for a pipe, restart the Mihomo core. ClashMeter retries automatically.
+- ClashMeter reads `external-controller` and `external-controller-pipe` from `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml`. It leaves that file unchanged.
+- If neither interface is available, enable **External Controller** in Clash Verge Rev. Choose a free loopback address such as `127.0.0.1:9097` and set a private secret. The mixed proxy port serves a different purpose. Never share your secret or full configuration.
 
 </details>
 

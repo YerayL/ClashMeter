@@ -21,7 +21,7 @@
 
 ## 快速上手
 
-1. 在 Windows x64 上启动 Clash Verge Rev。ClashMeter 自动读取本机 Mihomo 的 HTTP 控制接口配置。
+1. 在 Windows x64 上启动 Clash Verge Rev。ClashMeter 会自动通过本机 TCP 端口或 Windows 命名管道连接 Mihomo。
 2. 将 [ClashMeter.exe](https://github.com/YerayL/ClashMeter/releases/latest/download/ClashMeter.exe) 放在常用目录，双击运行。无需安装，也无需单独安装 Rust 或 Python。
 3. 首次启动默认显示英文。选择 **Settings → Language → 简体中文** 切换到中文界面。
 4. 选「代理」，再选「软件」「设备」或「服务」。点选左侧一行，右侧会显示各个目标域名或 IP 的上传量、下载量和占比。
@@ -114,7 +114,11 @@ ClashMeter 正常运行时约每 0.5 秒读取一次本机 [Mihomo 连接快照]
 <details>
 <summary><b>连接不上 Clash 时应检查什么？</b></summary>
 
-检查 Clash Verge Rev 是否正在运行，以及 `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml` 中是否有可用的本机 HTTP 控制接口。仅提供命名管道的配置暂不支持。ClashMeter 不修改 Clash 配置。
+如果看到「未找到 Clash 本机控制端口」，请先从托盘退出旧版并[升级 ClashMeter](https://github.com/YerayL/ClashMeter/releases/latest)。从 v0.5.1 起，ClashMeter 支持 Clash Verge Rev v2.6.0 普通模式和服务模式下的本机命名管道。使用管道时，无需开启「允许局域网连接」或 TCP 外部控制。
+
+- 用同一个 Windows 账户启动两个程序，先确认 Clash Verge Rev 的「连接」页面能正常显示。如果一直显示「等待 Clash 本机管道连接」，请重启 Mihomo 内核，ClashMeter 会自动重试。
+- ClashMeter 从 `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml` 读取 `external-controller` 和 `external-controller-pipe`，不会修改该文件。
+- 如果两个接口都不可用，可以在 Clash Verge Rev 中开启「外部控制器」，填入本机回环地址和空闲端口，例如 `127.0.0.1:9097`，并设置独立密钥。请勿填入混合代理端口，也不要分享密钥或完整配置。
 
 </details>
 
