@@ -5,6 +5,7 @@ traffic.lock
 *.log
 settings.json*
 devices.json*
+services.json*
 data/
 *.yaml
 *.yml

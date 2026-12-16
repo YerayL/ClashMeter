@@ -6,11 +6,13 @@ mod capture;
 mod paint;
 mod profiles;
 mod report;
+mod rule_editor;
+mod services;
 mod storage;
 mod tray;
 
 use paint::{scale, units, Fonts, Layout, LIST, STEP};
-use report::{Report, View, PERIODS};
+use report::{Panel, Report, View, PERIODS};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -30,7 +32,7 @@ use windows_sys::{
         Graphics::Gdi::{InvalidateRect, ScreenToClient},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{EM_SETCUEBANNER, EM_SETSEL},
+            Controls::{EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE},
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -48,8 +50,10 @@ const RESIZE: u32 = WM_APP + 53;
 const CLEAR: u32 = WM_APP + 54;
 const SEARCH: u32 = WM_APP + 55;
 const RENAME: u32 = WM_APP + 56;
+const EDIT_RULES: u32 = WM_APP + 57;
 const SETTINGS: usize = 1;
 const DATES: usize = 2;
+const SOURCES: usize = 3;
 const TIMER: usize = 7;
 
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
@@ -93,7 +97,7 @@ fn sampler() -> mpsc::Receiver<Frame> {
 struct App {
     hwnd: HWND,
     edit: HWND,
-    icon: HICON,
+    pending_host: Option<String>,
     layout: Layout,
     dpi: i32,
     fonts: Fonts,
@@ -112,6 +116,7 @@ struct App {
     report: Report,
     offset: [usize; 2],
     dragging: Option<(usize, i32)>,
+    hover: Option<paint::Hover>,
     dirty: bool,
 }
 
@@ -150,7 +155,7 @@ impl App {
     }
     fn change_scope(&mut self) {
         self.offset = [0, 0];
-        if !self.view.devices {
+        if self.view.panel != Panel::Devices {
             self.view.selected = None;
         }
         self.render();
@@ -167,9 +172,9 @@ impl App {
             SendMessageW(self.edit, WM_SETFONT, self.fonts.0[6] as usize, 1);
             MoveWindow(
                 self.edit,
-                scale(l + 11, dpi),
+                scale(l + 33, dpi),
                 scale(24, dpi),
-                scale(r - l - 43, dpi),
+                scale(r - l - 61, dpi),
                 scale(21, dpi),
                 1,
             );
@@ -245,12 +250,6 @@ impl App {
             self.render();
         }
     }
-    fn toggle_panel(&mut self, devices: bool) {
-        if self.view.devices != devices {
-            self.view.devices = devices;
-            self.reset();
-        }
-    }
     fn selected_ip(&self) -> Option<&str> {
         self.view.selected.as_ref().and_then(report::remote_ip)
     }
@@ -296,6 +295,13 @@ impl App {
             SetFocus(self.hwnd);
         }
         if (13..55).contains(&y) {
+            for (i, panel) in paint::PANELS.iter().enumerate() {
+                if paint::tab(i).contains(&x) && self.view.panel != *panel {
+                    self.view.switch(*panel);
+                    self.reset();
+                    return;
+                }
+            }
             if (m.w - 90..m.w - 16).contains(&x) {
                 post(self.hwnd, MENU, SETTINGS);
             }
@@ -313,14 +319,21 @@ impl App {
             }
         } else if (170..218).contains(&y) && x < m.mid {
             match x {
-                28..=86 => self.toggle_panel(false),
-                87..=145 => self.toggle_panel(true),
+                _ if (28..m.mid - 143).contains(&x) && self.view.panel == Panel::Services => {
+                    post(self.hwnd, MENU, SOURCES);
+                }
                 _ if x >= m.mid - 88 && x < m.mid - 6 => {
                     self.view.selected = None;
                     self.offset[1] = 0;
                     self.render();
                 }
-                _ if x >= m.mid - 143 && x < m.mid - 88 => self.rename_selected(),
+                _ if (m.mid - 143..m.mid - 88).contains(&x) => {
+                    if self.view.panel == Panel::Services {
+                        post(self.hwnd, EDIT_RULES, 0);
+                    } else {
+                        self.rename_selected();
+                    }
+                }
                 _ => (),
             }
         } else if (218..LIST).contains(&y) && x > m.mid {
@@ -410,6 +423,10 @@ impl App {
                 post(self.hwnd, EXIT, 0);
                 return Ok(());
             }
+            8 => {
+                post(self.hwnd, EDIT_RULES, 0);
+                return Ok(());
+            }
             _ => return Ok(()),
         }
         prefs.save(&self.dir)?;
@@ -453,7 +470,19 @@ impl App {
             }
             WM_LBUTTONDOWN => self.click(x, y),
             WM_RBUTTONUP
-                if self.view.devices
+                if (self.layout.mid + 6..self.layout.w - 26).contains(&x)
+                    && (LIST..LIST + STEP * self.layout.pagesize as i32).contains(&y) =>
+            {
+                let i = self.offset[1] + ((y - LIST) / STEP) as usize;
+                if let Some((host, _)) = self.report.hosts.get(i) {
+                    if services::domain(host).is_some() {
+                        self.pending_host = Some(host.clone());
+                        post(self.hwnd, EDIT_RULES, 0);
+                    }
+                }
+            }
+            WM_RBUTTONUP
+                if self.view.panel == Panel::Devices
                     && x >= 18
                     && x < self.layout.mid - 6
                     && y >= LIST
@@ -471,6 +500,28 @@ impl App {
                 }
             }
             WM_MOUSEMOVE if self.dragging.is_some() => self.drag(y),
+            WM_MOUSEMOVE => {
+                let next = self.layout.hover(x, y);
+                if self.hover != next {
+                    if self.hover.is_none() {
+                        unsafe {
+                            TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: self.hwnd,
+                                dwHoverTime: 0,
+                            });
+                        }
+                    }
+                    self.hover = next;
+                    self.redraw();
+                }
+            }
+            WM_MOUSELEAVE => {
+                if self.hover.take().is_some() {
+                    self.redraw();
+                }
+            }
             WM_CAPTURECHANGED => self.dragging = None,
             WM_LBUTTONUP if self.dragging.is_some() => {
                 self.dragging = None;
@@ -511,7 +562,7 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
 // Native menus and modal dialogs pump messages. Never keep a mutable
 // application borrow while tracking a menu, showing a dialog or exiting.
 unsafe fn popup(hwnd: HWND, kind: usize) {
-    let Some((prefs, m, dpi, tray, mut dates, period)) = with_app(|a| {
+    let Some((prefs, m, dpi, tray, mut dates, period, choices, filter)) = with_app(|a| {
         (
             a.prefs,
             a.layout,
@@ -523,6 +574,8 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
                 Vec::new()
             },
             a.period.clone(),
+            a.report.device_choices.clone(),
+            a.view.device_filter.clone(),
         )
     }) else {
         return;
@@ -539,7 +592,9 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     };
     if kind == SETTINGS {
+        item(8, "服务规则…", false, true);
         item(1, "分开显示浏览器独立目录", prefs.split_profiles, true);
+        separator();
         item(4, "开机自启", storage::startup_enabled(), true);
         item(3, "启动时隐藏到托盘", prefs.start_hidden, tray);
         item(2, "关闭窗口时隐藏到托盘", prefs.close_to_tray, tray);
@@ -548,6 +603,15 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
         item(6, "打开数据目录", false, true);
         separator();
         item(7, "退出", false, true);
+    } else if kind == SOURCES {
+        // A live refresh may reorder devices while the native menu is open.
+        // Resolve the command against this menu's snapshot, never the new report.
+        for (i, (key, name)) in choices.iter().enumerate() {
+            if i == 1 {
+                separator();
+            }
+            item(100 + i, &name.replace('&', "&&"), *key == filter, true);
+        }
     } else {
         dates.splice(0..0, PERIODS.iter().map(|p| p.to_string()));
         for (i, d) in dates.iter().enumerate() {
@@ -557,14 +621,19 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
             item(100 + i, d, *d == period, true);
         }
     }
+    let (x, y, align) = match kind {
+        SOURCES => (28, 212, TPM_LEFTALIGN),
+        SETTINGS => (m.w - 18, 54, TPM_RIGHTALIGN),
+        _ => (m.w - 100, 54, TPM_RIGHTALIGN),
+    };
     let mut pt = POINT {
-        x: scale(m.w - if kind == SETTINGS { 18 } else { 100 }, dpi),
-        y: scale(54, dpi),
+        x: scale(x, dpi),
+        y: scale(y, dpi),
     };
     windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
     let cmd = TrackPopupMenu(
         menu,
-        TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_NONOTIFY,
+        TPM_RETURNCMD | align | TPM_NONOTIFY,
         pt.x,
         pt.y,
         0,
@@ -572,7 +641,16 @@ unsafe fn popup(hwnd: HWND, kind: usize) {
         null(),
     );
     DestroyMenu(menu);
-    if cmd != 0 {
+    if kind == SOURCES {
+        if cmd >= 100 {
+            if let Some((id, _)) = choices.get(cmd as usize - 100) {
+                with_app(|a| {
+                    a.view.device_filter = id.clone();
+                    a.reset();
+                });
+            }
+        }
+    } else if cmd != 0 {
         if let Some(Err(e)) = with_app(|a| a.choose(cmd as usize, &dates)) {
             alert(hwnd, &e);
         }
@@ -614,6 +692,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         MENU => {
             popup(hwnd, wp);
+            return 0;
+        }
+        EDIT_RULES => {
+            if let Some((dir, host)) = with_app(|a| (a.dir.clone(), a.pending_host.take())) {
+                // Re-read before editing so malformed or externally changed rules
+                // are never silently overwritten by the in-memory fallback.
+                match services::Rules::load(&dir)
+                    .and_then(|current| rule_editor::edit(hwnd, &dir, &current, host.as_deref()))
+                {
+                    Ok(Some(rules)) => {
+                        with_app(|a| {
+                            a.view.rules = rules;
+                            a.reset();
+                        });
+                    }
+                    Ok(None) => (),
+                    Err(error) => alert(hwnd, &error),
+                }
+            }
             return 0;
         }
         RENAME => {
@@ -746,6 +843,21 @@ unsafe fn run() -> Result<(), String> {
     if hwnd.is_null() {
         return Err("无法创建主窗口".into());
     }
+    let small = LoadImageW(
+        module,
+        1 as *const u16,
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_SHARED,
+    );
+    let tray_icon = if small.is_null() {
+        icon
+    } else {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+        small
+    };
+    paint::caption(hwnd);
     let edit = CreateWindowExW(
         0,
         w!("EDIT"),
@@ -763,20 +875,19 @@ unsafe fn run() -> Result<(), String> {
     if edit.is_null() {
         return Err("无法创建搜索框".into());
     }
-    SendMessageW(
-        edit,
-        EM_SETCUEBANNER,
-        1,
-        w!("搜索软件、设备或域名") as isize,
-    );
-    let tray = Tray::new(hwnd, icon);
+    SendMessageW(edit, EM_SETCUEBANNER, 1, w!("搜索  (Ctrl+F)") as isize);
+    let tray = Tray::new(hwnd, tray_icon);
     let aliases = aliases::load(&dir);
+    let rules = services::Rules::load(&dir).unwrap_or_else(|err| {
+        alert(hwnd, &format!("{err}\n本次仅使用内置服务规则。"));
+        services::Rules::default()
+    });
     let background =
         tray.active() && (prefs.start_hidden || std::env::args_os().any(|x| x == "--background"));
     let mut app = App {
         hwnd,
         edit,
-        icon,
+        pending_host: None,
         layout: Layout::new(hwnd, dpi),
         dpi,
         fonts: Fonts::new(dpi),
@@ -793,6 +904,7 @@ unsafe fn run() -> Result<(), String> {
         period: PERIODS[0].into(),
         view: View {
             aliases,
+            rules,
             split: prefs.split_profiles,
             sort: 3,
             ..View::default()
@@ -800,6 +912,7 @@ unsafe fn run() -> Result<(), String> {
         report: Report::default(),
         offset: [0, 0],
         dragging: None,
+        hover: None,
         dirty: true,
     };
     app.resize();

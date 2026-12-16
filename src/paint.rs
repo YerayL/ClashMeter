@@ -2,20 +2,42 @@ use super::*;
 use report::{human, ratio, size, ROUTES};
 use windows_sys::Win32::Graphics::Gdi::*;
 
-const BG: u32 = 0xf3f6f8;
+const BG: u32 = 0xf3f3f3;
 const PAPER: u32 = 0xffffff;
-const TEXT: u32 = 0x122a37;
-const MUTED: u32 = 0x536b76;
-const BORDER: u32 = 0xdce5e9;
-const HEAD: u32 = 0xf5f8fa;
-const ACCENT: u32 = 0x00786b;
-const MINT: u32 = 0xe1f5ef;
-const WARN: u32 = 0xac4920;
+const SURFACE: u32 = 0xfbfbfb;
+const TEXT: u32 = 0x1b1b1b;
+const MUTED: u32 = 0x606060;
+const BORDER: u32 = 0xdedede;
+const HEAD: u32 = 0xf6f6f6;
+const ACCENT: u32 = 0xc2410c;
+const TINT: u32 = 0xffefe5;
+const HOVER: u32 = 0xeeeeee;
+const OK: u32 = 0x107c10;
+const WARN: u32 = 0xb1400b;
 const R: u32 = DT_RIGHT;
 const L: u32 = DT_LEFT;
 pub const TOP: i32 = 170;
 pub const LIST: i32 = 250;
 pub const STEP: i32 = 36;
+pub const PANELS: [Panel; 3] = [Panel::Software, Panel::Devices, Panel::Services];
+
+pub fn tab(i: usize) -> std::ops::Range<i32> {
+    let x = 18 + i as i32 * 78;
+    x..x + 76
+}
+
+pub unsafe fn caption(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    };
+    // Older versions of Windows keep the system caption when unsupported.
+    for (attr, color) in [
+        (DWMWA_CAPTION_COLOR, rgb(BG)),
+        (DWMWA_TEXT_COLOR, rgb(TEXT)),
+    ] {
+        DwmSetWindowAttribute(hwnd, attr as u32, (&color as *const u32).cast(), 4);
+    }
+}
 
 pub fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
@@ -27,6 +49,13 @@ pub fn units(v: i32, d: i32) -> i32 {
     (v * 96 + d / 2) / d
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Hover {
+    Tab(usize),
+    Route(usize),
+    Row(usize, usize),
+}
+
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub w: i32,
@@ -35,6 +64,31 @@ pub struct Layout {
     pub pagesize: usize,
 }
 impl Layout {
+    pub fn hover(self, x: i32, y: i32) -> Option<Hover> {
+        if (16..51).contains(&y) {
+            return (0..PANELS.len())
+                .find(|&i| tab(i).contains(&x))
+                .map(Hover::Tab);
+        }
+        if (65..157).contains(&y) {
+            return (0..ROUTES.len())
+                .find(|&i| {
+                    let (l, r) = self.card(i);
+                    (l..r).contains(&x)
+                })
+                .map(Hover::Route);
+        }
+        if (LIST..LIST + STEP * self.pagesize as i32).contains(&y) {
+            let i = ((y - LIST) / STEP) as usize;
+            if (18..self.mid - 6).contains(&x) {
+                return Some(Hover::Row(0, i));
+            }
+            if (self.mid + 6..self.w - 18).contains(&x) {
+                return Some(Hover::Row(1, i));
+            }
+        }
+        None
+    }
     pub fn scrollbar(self, offset: usize, n: usize) -> Option<(i32, i32, i32)> {
         if n <= self.pagesize {
             return None;
@@ -58,8 +112,8 @@ impl Layout {
     }
     pub fn card(&self, i: usize) -> (i32, i32) {
         (
-            18 + (self.w - 24) * i as i32 / 4,
-            6 + (self.w - 24) * (i as i32 + 1) / 4,
+            18 + (self.w - 36) * i as i32 / 4,
+            18 + (self.w - 36) * (i as i32 + 1) / 4,
         )
     }
     pub fn columns(&self) -> [i32; 6] {
@@ -79,7 +133,7 @@ impl Layout {
     }
 }
 
-pub struct Fonts(pub [HFONT; 7]);
+pub struct Fonts(pub [HFONT; 8]);
 impl Fonts {
     pub fn new(dpi: i32) -> Self {
         Self(
@@ -87,10 +141,11 @@ impl Fonts {
                 (13, 400),
                 (13, 600),
                 (15, 600),
-                (21, 700),
-                (25, 700),
+                (15, 0),
+                (24, 600),
                 (12, 400),
                 (14, 400),
+                (14, 0),
             ]
             .map(|(h, b)| unsafe {
                 CreateFontW(
@@ -98,7 +153,7 @@ impl Fonts {
                     0,
                     0,
                     0,
-                    b,
+                    if b == 0 { 400 } else { b },
                     0,
                     0,
                     0,
@@ -107,7 +162,11 @@ impl Fonts {
                     0,
                     5,
                     0,
-                    w!("Microsoft YaHei UI"),
+                    if b == 0 {
+                        w!("Segoe MDL2 Assets")
+                    } else {
+                        w!("Microsoft YaHei UI")
+                    },
                 )
             }),
         )
@@ -201,7 +260,7 @@ impl Canvas<'_> {
     }
     fn scroll(&self, end: i32, layout: Layout, offset: usize, n: usize) {
         if let Some((y, len, _)) = layout.scrollbar(offset, n) {
-            self.round(end - 7, y, end - 2, y + len, 0xc6d3d9, 0xc6d3d9, 2);
+            self.round(end - 7, y, end - 2, y + len, 0xc0c0c0, 0xc0c0c0, 2);
         }
     }
 
@@ -211,20 +270,45 @@ impl Canvas<'_> {
         let mid = m.mid;
         let report = &a.report;
         self.fill(0, 0, w + 1, m.h + 1, BG);
-        unsafe {
-            DrawIconEx(
-                self.dc,
-                self.p(19),
-                self.p(19),
-                a.icon,
-                self.p(28),
-                self.p(28),
-                0,
-                null_mut(),
-                DI_NORMAL,
+        let panel = a.view.panel;
+        for (i, (glyph, name)) in [
+            ("\u{e71d}", "软件"),
+            ("\u{e772}", "设备"),
+            ("\u{e774}", "服务"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bounds = tab(i);
+            let (l, r) = (bounds.start, bounds.end);
+            let active = panel == PANELS[i];
+            if active {
+                self.round(l, 16, r, 51, PAPER, BORDER, 6);
+                self.round(l + 26, 48, r - 26, 51, ACCENT, ACCENT, 2);
+            } else if a.hover == Some(Hover::Tab(i)) {
+                self.round(l, 16, r, 51, SURFACE, SURFACE, 6);
+            }
+            self.text(
+                glyph,
+                l + 8,
+                l + 32,
+                16,
+                34,
+                3,
+                if active { ACCENT } else { MUTED },
+                DT_CENTER,
+            );
+            self.text(
+                name,
+                l + 35,
+                r - 5,
+                16,
+                34,
+                if active { 1 } else { 0 },
+                TEXT,
+                L,
             );
         }
-        self.text("ClashMeter", 56, 191, 10, 45, 3, TEXT, L);
         let (x1, x2) = m.edit();
         let status = if a.error.is_empty() {
             &a.status
@@ -232,90 +316,131 @@ impl Canvas<'_> {
             &a.error
         };
         let color = if a.error.is_empty() && a.connected {
-            ACCENT
+            OK
         } else {
             WARN
         };
-        self.round(202, 30, 209, 37, color, color, 4);
-        self.text(status, 217, x1 - 9, 11, 45, 0, color, L);
-        self.round(x1, 16, x2, 51, PAPER, BORDER, 7);
+        self.round(267, 30, 274, 37, color, color, 4);
+        self.text(
+            status,
+            281,
+            x1 - 5,
+            11,
+            45,
+            5,
+            if color == OK { MUTED } else { WARN },
+            L,
+        );
+        self.round(x1, 16, x2, 51, PAPER, BORDER, 6);
+        self.text("\u{e721}", x1 + 5, x1 + 31, 16, 35, 7, MUTED, DT_CENTER);
         if !a.view.search.is_empty() {
             self.text("×", x2 - 28, x2 - 3, 16, 35, 2, MUTED, DT_CENTER);
         }
-        self.round(w - 232, 16, w - 100, 51, PAPER, BORDER, 7);
-        self.text(&a.period, w - 220, w - 120, 16, 35, 1, TEXT, L);
+        self.round(w - 232, 16, w - 100, 51, PAPER, BORDER, 6);
+        self.text(&a.period, w - 218, w - 125, 16, 35, 0, TEXT, L);
         self.arrow(w - 116, 33, true, MUTED);
-        self.round(w - 90, 16, w - 18, 51, PAPER, BORDER, 7);
-        self.text("设置", w - 76, w - 38, 16, 35, 1, TEXT, L);
-        self.arrow(w - 34, 33, true, MUTED);
+        self.round(w - 90, 16, w - 18, 51, SURFACE, BORDER, 6);
+        self.text("\u{e713}", w - 83, w - 61, 16, 35, 3, TEXT, DT_CENTER);
+        self.text("设置", w - 55, w - 21, 16, 35, 0, TEXT, L);
 
+        self.round(18, 65, w - 18, 157, SURFACE, BORDER, 8);
         for (i, label) in ROUTES.iter().enumerate() {
             let (l, r) = m.card(i);
             let [up, down] = report.sums[i];
             let on = a.view.route == i;
-            let (paper, line, title, num) = if on {
-                (ACCENT, ACCENT, 0xcaf3e9, PAPER)
-            } else {
-                (PAPER, BORDER, MUTED, TEXT)
-            };
-            self.round(l, 65, r, 157, paper, line, 10);
-            self.text(label, l + 16, r - 10, 73, 20, 1, title, L);
-            self.text(&human(up + down), l + 15, r - 10, 92, 34, 4, num, L);
+            if i > 0 {
+                self.fill(l, 82, l + 1, 140, BORDER);
+            }
+            if on {
+                self.round(l + 5, 70, r - 5, 152, 0xfff3eb, 0xfff3eb, 6);
+                self.round(l + 5, 91, l + 8, 131, ACCENT, ACCENT, 2);
+            } else if a.hover == Some(Hover::Route(i)) {
+                self.round(l + 5, 70, r - 5, 152, HOVER, HOVER, 6);
+            }
+            self.text(
+                label,
+                l + 20,
+                r - 10,
+                74,
+                20,
+                1,
+                if on { ACCENT } else { MUTED },
+                L,
+            );
+            self.text(
+                &human(up + down),
+                l + 19,
+                r - 10,
+                92,
+                34,
+                4,
+                if on { ACCENT } else { TEXT },
+                L,
+            );
             self.text(
                 &format!("↑ {}    ↓ {}", human(up), human(down)),
-                l + 16,
+                l + 20,
                 r - 6,
-                126,
+                125,
                 23,
                 5,
-                title,
+                MUTED,
                 L,
             );
         }
         for (l, r) in [(18, mid - 6), (mid + 6, w - 18)] {
-            self.round(l, TOP, r, m.h - 16, PAPER, BORDER, 10);
+            self.round(l, TOP, r, m.h - 16, PAPER, BORDER, 8);
             self.fill(l + 1, 218, r - 1, LIST, HEAD);
         }
-        let devices = a.view.devices;
-        self.round(28, 178, 146, 210, BG, BG, 7);
-        for (label, left, active) in [("软件", 30, !devices), ("设备", 87, devices)] {
-            if active {
-                self.round(left, 180, left + 57, 208, PAPER, BORDER, 6);
-            }
+        let services = panel == Panel::Services;
+        if services {
+            self.round(28, 179, mid - 145, 209, SURFACE, BORDER, 5);
+            self.text(&report.device_label, 39, mid - 172, 179, 30, 0, TEXT, L);
+            self.arrow(mid - 161, 194, true, MUTED);
+        } else {
+            let title = if panel == Panel::Devices {
+                "设备用量"
+            } else {
+                "软件用量"
+            };
+            self.text(title, 34, mid - 145, TOP, 48, 2, TEXT, L);
+        }
+        if services || a.selected_ip().is_some() {
             self.text(
-                label,
-                left,
-                left + 57,
-                180,
-                28,
-                1,
-                if active { ACCENT } else { MUTED },
+                if services { "规则" } else { "备注" },
+                mid - 143,
+                mid - 88,
+                TOP,
+                48,
+                0,
+                ACCENT,
                 DT_CENTER,
             );
-        }
-        if a.selected_ip().is_some() {
-            self.text("备注", mid - 143, mid - 88, TOP, 48, 1, ACCENT, DT_CENTER);
             self.fill(mid - 88, 187, mid - 87, 201, BORDER);
         }
         self.text(
-            if devices {
-                "全部设备"
-            } else {
-                "全部软件"
-            },
+            panel.all(),
             mid - 85,
             mid - 22,
             TOP,
             48,
-            1,
-            ACCENT,
+            0,
+            if a.view.selected.is_some() {
+                ACCENT
+            } else {
+                MUTED
+            },
             R,
         );
         let [u, d] = report.selected_sum;
         let summary = format!("↑ {}    ↓ {}    合计 {}", human(u), human(d), human(u + d));
         let room = if w < 1020 { 250 } else { 300 };
         self.text(
-            &report.selected_name,
+            if a.view.selected.is_some() {
+                &report.selected_name
+            } else {
+                "域名明细"
+            },
             mid + 21,
             w - 34 - room,
             TOP,
@@ -330,14 +455,14 @@ impl Canvas<'_> {
             w - 33,
             TOP,
             48,
-            if w < 1020 { 5 } else { 1 },
-            ACCENT,
+            if w < 1020 { 5 } else { 0 },
+            MUTED,
             R,
         );
-        let title = if devices {
-            "设备 / IP"
-        } else {
-            "软件名称"
+        let title = match panel {
+            Panel::Devices => "设备 / IP",
+            Panel::Software => "软件名称",
+            Panel::Services => "服务名称",
         };
         self.text(
             &format!("{title}  ·  {}", report.count),
@@ -394,17 +519,19 @@ impl Canvas<'_> {
                 TEXT
             };
             if selected {
-                self.fill(19, y, mid - 7, y + STEP, MINT);
-                self.fill(19, y, 22, y + STEP, ACCENT);
+                self.round(23, y + 1, mid - 12, y + STEP - 1, TINT, TINT, 5);
+                self.round(23, y + 8, 26, y + STEP - 8, ACCENT, ACCENT, 2);
+            } else if a.hover == Some(Hover::Row(0, i)) {
+                self.round(23, y + 1, mid - 12, y + STEP - 1, HOVER, HOVER, 5);
             } else if child {
-                self.fill(19, y, mid - 7, y + STEP, 0xf7fafb);
+                self.fill(19, y, mid - 7, y + STEP, SURFACE);
             }
             if row.branch {
                 self.arrow(35, y + 18, row.open, colour);
             }
             if child {
-                self.fill(35, y, 36, y + STEP, 0xcadadd);
-                self.fill(35, y + 18, 44, y + 19, 0xcadadd);
+                self.fill(35, y, 36, y + STEP, BORDER);
+                self.fill(35, y + 18, 44, y + 19, BORDER);
             }
             let ip = report::remote_ip(&row.key).filter(|&s| s != row.name);
             if let Some(address) = ip {
@@ -464,8 +591,10 @@ impl Canvas<'_> {
             .enumerate()
         {
             let y = LIST + i as i32 * STEP;
-            if i % 2 == 1 {
-                self.fill(mid + 7, y, w - 19, y + STEP, 0xf8fafc);
+            if a.hover == Some(Hover::Row(1, i)) {
+                self.round(mid + 11, y + 1, w - 23, y + STEP - 1, HOVER, HOVER, 5);
+            } else if i % 2 == 1 {
+                self.fill(mid + 7, y, w - 19, y + STEP, SURFACE);
             }
             let values = [
                 human(v[0]),

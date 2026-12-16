@@ -1,45 +1,87 @@
 """Build the Windows application and notification-area icon (standard library)."""
 
-from math import hypot
+from math import ceil, hypot
 from pathlib import Path
 from struct import pack
 import zlib
 
 
+# A swept arrow with a diagonal cut at the tail. Coordinates are on a
+# 16-unit grid. The third number trims each corner for a quadratic fillet.
+ARROW = [
+    (5.54, -0.36, 1.48),
+    (-0.55, 7.20, 1.82),
+    (2.88, 6.06, 0.44),
+    (1.23, 14.70, 1.40),
+    (5.18, 11.45, 0.56),
+    (6.28, 6.06, 0.44),
+    (9.70, 7.20, 1.65),
+]
+
+
+def outline():
+    for i, (x, y, radius) in enumerate(ARROW):
+        def trim(point):
+            dx, dy = point[0] - x, point[1] - y
+            scale = radius / hypot(dx, dy)
+            return x + dx * scale, y + dy * scale
+
+        ax, ay = trim(ARROW[i - 1])
+        bx, by = trim(ARROW[(i + 1) % len(ARROW)])
+        for step in range(17):
+            t = step / 16
+            u = 1 - t
+            yield (u*u*ax + 2*t*u*x + t*t*bx, u*u*ay + 2*t*u*y + t*t*by)
+
+
+def coverage(size):
+    # Integrate the silhouette and the angled fold separately. Rendering
+    # every resolution directly keeps the two arrows distinct even at 16 px.
+    samples = 12 if size <= 48 else 6
+    scale = 16 / (size * samples)
+    path = list(outline())
+    edges = list(zip(path, path[1:] + path[:1]))
+    body = [0] * (size * size)
+    shade = body.copy()
+    for row in range(size * samples):
+        y = (row + .5) * scale
+        cuts = sorted(
+            x0 + (x1-x0) * (y-y0) / (y1-y0)
+            for (x0, y0), (x1, y1) in edges if (y0 <= y) != (y1 <= y)
+        )
+        fold = (5.47 - .193*y) / scale
+        for left, right in zip(cuts[::2], cuts[1::2]):
+            for col in range(ceil(left/scale - .5), ceil(right/scale - .5)):
+                index = (row // samples) * size + col // samples
+                body[index] += 1
+                shade[index] += col + .5 > fold
+    return body, shade, samples**2
+
+
+def blend(a, b, t):
+    t = min(1, max(0, t))
+    return tuple(x + (y-x)*t for x, y in zip(a, b))
+
+
 def pixels(size):
-    # Draw two rounded arrows on a 16-unit grid. Sample each physical icon
-    # individually so thin stems remain legible at notification-area sizes.
-    samples = 8 if size <= 48 else 3
-    scale = 16 / size / samples
-    stroke = 1 if size <= 20 else .94
-    count = samples ** 2
+    body, shade, count = coverage(size)
     for y in range(size):
         line = bytearray()
         for x in range(size):
-            cover = ink = 0
-            for sy in range(samples):
-                v = (samples*y + sy + .5)*scale
-                dy = max(abs(v - 8) - 4, 0)
-                for sx in range(samples):
-                    u = (samples*x + sx + .5)*scale
-                    dx = max(abs(u - 8) - 4, 0)
-                    if dx*dx + dy*dy > 16:
-                        continue
-                    cover += 1
-                    # Mirror the left arrow through the centre to draw its pair.
-                    a, b = (u, v) if u < 8 else (16-u, 16-v)
-                    a = abs(a - 5)
-                    b -= 3.6
-                    if a <= stroke and 0 <= b <= 8.5 or hypot(a, b - 8.5) <= stroke:
-                        ink += 1
-                    else:
-                        t = min(2.4, max(0, (a + b) / 2))
-                        if hypot(a - t, b - t) <= stroke:
-                            ink += 1
-            grad = (.35 * (x+.5) + .65 * (y+.5)) / size
-            rgb = (0, 146 - 65*grad, 132 - 50*grad)
-            line.extend(round(c + (255-c)*ink/max(1, cover)) for c in rgb)
-            line.append(round(255*cover/count))
+            # A half-turn creates the downlink. Keep the light source fixed.
+            index = y*size + x
+            reverse = -1 - index
+            area = body[index] + body[reverse]
+            if not area:
+                line.extend(b'\0\0\0\0')
+                continue
+            depth = (shade[index] + body[reverse] - shade[reverse]) / area
+            z = (.10*x + .90*y + .5) * 16 / size
+            amber = blend((255, 202, 29), (255, 109, 0), z/5)
+            bright = blend(amber, (231, 52, 7), (z-5)/8.5)
+            dark = blend((255, 128, 0), (183, 44, 9), z/12)
+            line.extend(round(c) for c in blend(bright, dark, .13 + .43*depth))
+            line.append(round(255 * area / count))
         yield bytes(line)
 
 
@@ -84,4 +126,7 @@ def build(path):
 
 
 if __name__ == '__main__':
-    build(Path(__file__).resolve().parents[1] / 'icon.ico')
+    root = Path(__file__).resolve().parents[1]
+    build(root / 'icon.ico')
+    (root / 'assets').mkdir(exist_ok=True)
+    (root / 'assets' / 'icon.png').write_bytes(image(128))
