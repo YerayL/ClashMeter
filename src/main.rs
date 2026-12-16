@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case)]
 
+mod aliases;
 mod capture;
 mod paint;
 mod profiles;
@@ -37,7 +38,8 @@ use windows_sys::{
     },
 };
 
-pub type Rows = BTreeMap<(String, String, String), [u64; 2]>;
+/// Outbound class, application, destination and source device, in that order.
+pub type Rows = BTreeMap<(String, String, String, String), [u64; 2]>;
 type Frame = Result<capture::Sample, String>;
 const MENU: u32 = WM_APP + 50;
 const SHOW: u32 = WM_APP + 51;
@@ -45,6 +47,7 @@ const EXIT: u32 = WM_APP + 52;
 const RESIZE: u32 = WM_APP + 53;
 const CLEAR: u32 = WM_APP + 54;
 const SEARCH: u32 = WM_APP + 55;
+const RENAME: u32 = WM_APP + 56;
 const SETTINGS: usize = 1;
 const DATES: usize = 2;
 const TIMER: usize = 7;
@@ -145,6 +148,13 @@ impl App {
         self.view.selected = None;
         self.render();
     }
+    fn change_scope(&mut self) {
+        self.offset = [0, 0];
+        if !self.view.devices {
+            self.view.selected = None;
+        }
+        self.render();
+    }
     fn resize(&mut self) {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
         if self.dpi != dpi {
@@ -235,6 +245,20 @@ impl App {
             self.render();
         }
     }
+    fn toggle_panel(&mut self, devices: bool) {
+        if self.view.devices != devices {
+            self.view.devices = devices;
+            self.reset();
+        }
+    }
+    fn selected_ip(&self) -> Option<&str> {
+        self.view.selected.as_ref().and_then(report::remote_ip)
+    }
+    fn rename_selected(&self) {
+        if self.selected_ip().is_some() {
+            post(self.hwnd, RENAME, 0);
+        }
+    }
     fn click(&mut self, x: i32, y: i32) {
         let m = self.layout;
         if (LIST..m.h - 18).contains(&y) {
@@ -283,14 +307,22 @@ impl App {
                 let (l, r) = m.card(i);
                 if (l..r).contains(&x) {
                     self.view.route = i;
-                    self.reset();
+                    self.change_scope();
                     break;
                 }
             }
         } else if (170..218).contains(&y) && x < m.mid {
-            self.view.selected = None;
-            self.offset[1] = 0;
-            self.render();
+            match x {
+                28..=86 => self.toggle_panel(false),
+                87..=145 => self.toggle_panel(true),
+                _ if x >= m.mid - 88 && x < m.mid - 6 => {
+                    self.view.selected = None;
+                    self.offset[1] = 0;
+                    self.render();
+                }
+                _ if x >= m.mid - 143 && x < m.mid - 88 => self.rename_selected(),
+                _ => (),
+            }
         } else if (218..LIST).contains(&y) && x > m.mid {
             let cols = m.columns();
             for i in 0..5 {
@@ -311,6 +343,10 @@ impl App {
         }
     }
     fn key(&mut self, key: u16) {
+        if key == VK_F2 {
+            self.rename_selected();
+            return;
+        }
         if self.report.apps.is_empty() {
             return;
         }
@@ -347,7 +383,7 @@ impl App {
         if command >= 100 {
             if let Some(period) = dates.get(command - 100) {
                 self.period = period.clone();
-                self.reset();
+                self.change_scope();
             }
             return Ok(());
         }
@@ -416,6 +452,24 @@ impl App {
                 self.wheel(units(pt.x, self.dpi), (wp >> 16) as i16 as i32);
             }
             WM_LBUTTONDOWN => self.click(x, y),
+            WM_RBUTTONUP
+                if self.view.devices
+                    && x >= 18
+                    && x < self.layout.mid - 6
+                    && y >= LIST
+                    && y < LIST + STEP * self.layout.pagesize as i32 =>
+            {
+                let i = self.offset[0] + ((y - LIST) / STEP) as usize;
+                if self
+                    .report
+                    .apps
+                    .get(i)
+                    .is_some_and(|r| report::remote_ip(&r.key).is_some())
+                {
+                    self.pick(i, false);
+                    self.rename_selected();
+                }
+            }
             WM_MOUSEMOVE if self.dragging.is_some() => self.drag(y),
             WM_CAPTURECHANGED => self.dragging = None,
             WM_LBUTTONUP if self.dragging.is_some() => {
@@ -562,6 +616,40 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             popup(hwnd, wp);
             return 0;
         }
+        RENAME => {
+            let current = with_app(|a| {
+                let ip = a.selected_ip()?;
+                Some((
+                    ip.to_owned(),
+                    a.view.aliases.get(ip).cloned().unwrap_or_default(),
+                ))
+            })
+            .flatten();
+            if let Some((ip, old)) = current {
+                // The modal editor pumps timer events. Keep the IP, not the moving row index.
+                match aliases::edit(hwnd, &ip, &old) {
+                    Ok(Some(name)) if name != old => {
+                        if let Some(Err(err)) = with_app(|a| -> Result<(), String> {
+                            let mut updated = a.view.aliases.clone();
+                            if name.is_empty() {
+                                updated.remove(&ip);
+                            } else {
+                                updated.insert(ip, name);
+                            }
+                            aliases::save(&a.dir, &updated)?;
+                            a.view.aliases = updated;
+                            a.render();
+                            Ok(())
+                        }) {
+                            alert(hwnd, &err);
+                        }
+                    }
+                    Err(err) => alert(hwnd, &err),
+                    _ => (),
+                }
+            }
+            return 0;
+        }
         SHOW => {
             ShowWindow(
                 hwnd,
@@ -675,8 +763,14 @@ unsafe fn run() -> Result<(), String> {
     if edit.is_null() {
         return Err("无法创建搜索框".into());
     }
-    SendMessageW(edit, EM_SETCUEBANNER, 1, w!("搜索软件或域名") as isize);
+    SendMessageW(
+        edit,
+        EM_SETCUEBANNER,
+        1,
+        w!("搜索软件、设备或域名") as isize,
+    );
     let tray = Tray::new(hwnd, icon);
+    let aliases = aliases::load(&dir);
     let background =
         tray.active() && (prefs.start_hidden || std::env::args_os().any(|x| x == "--background"));
     let mut app = App {
@@ -698,6 +792,7 @@ unsafe fn run() -> Result<(), String> {
         error: String::new(),
         period: PERIODS[0].into(),
         view: View {
+            aliases,
             split: prefs.split_profiles,
             sort: 3,
             ..View::default()

@@ -276,17 +276,41 @@ impl Canvas<'_> {
             self.round(l, TOP, r, m.h - 16, PAPER, BORDER, 10);
             self.fill(l + 1, 218, r - 1, LIST, HEAD);
         }
+        let devices = a.view.devices;
+        self.round(28, 178, 146, 210, BG, BG, 7);
+        for (label, left, active) in [("软件", 30, !devices), ("设备", 87, devices)] {
+            if active {
+                self.round(left, 180, left + 57, 208, PAPER, BORDER, 6);
+            }
+            self.text(
+                label,
+                left,
+                left + 57,
+                180,
+                28,
+                1,
+                if active { ACCENT } else { MUTED },
+                DT_CENTER,
+            );
+        }
+        if a.selected_ip().is_some() {
+            self.text("备注", mid - 143, mid - 88, TOP, 48, 1, ACCENT, DT_CENTER);
+            self.fill(mid - 88, 187, mid - 87, 201, BORDER);
+        }
         self.text(
-            &format!("软件  {}", report.count),
-            34,
-            mid - 113,
+            if devices {
+                "全部设备"
+            } else {
+                "全部软件"
+            },
+            mid - 85,
+            mid - 22,
             TOP,
             48,
-            2,
-            TEXT,
-            L,
+            1,
+            ACCENT,
+            R,
         );
-        self.text("全部软件", mid - 108, mid - 22, TOP, 48, 1, ACCENT, R);
         let [u, d] = report.selected_sum;
         let summary = format!("↑ {}    ↓ {}    合计 {}", human(u), human(d), human(u + d));
         let room = if w < 1020 { 250 } else { 300 };
@@ -310,7 +334,21 @@ impl Canvas<'_> {
             ACCENT,
             R,
         );
-        self.text("软件名称", 34, mid - 167, 218, 32, 5, MUTED, L);
+        let title = if devices {
+            "设备 / IP"
+        } else {
+            "软件名称"
+        };
+        self.text(
+            &format!("{title}  ·  {}", report.count),
+            34,
+            mid - 167,
+            218,
+            32,
+            5,
+            MUTED,
+            L,
+        );
         self.text("合计 ↓", mid - 167, mid - 88, 218, 32, 5, MUTED, R);
         self.text("占比", mid - 84, mid - 22, 218, 32, 5, MUTED, R);
         let columns = m.columns();
@@ -368,6 +406,19 @@ impl Canvas<'_> {
                 self.fill(35, y, 36, y + STEP, 0xcadadd);
                 self.fill(35, y + 18, 44, y + 19, 0xcadadd);
             }
+            let ip = report::remote_ip(&row.key).filter(|&s| s != row.name);
+            if let Some(address) = ip {
+                self.text(
+                    address,
+                    53,
+                    mid - 165,
+                    y + 18,
+                    17,
+                    5,
+                    if selected { ACCENT } else { MUTED },
+                    L,
+                );
+            }
             self.text(
                 &row.name,
                 if child {
@@ -379,7 +430,7 @@ impl Canvas<'_> {
                 },
                 mid - 167,
                 y,
-                STEP,
+                if ip.is_some() { 20 } else { STEP },
                 if selected || row.branch { 1 } else { 0 },
                 colour,
                 L,

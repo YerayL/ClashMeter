@@ -13,11 +13,21 @@ use std::{
     ptr::{null, null_mut},
     time::{Duration, Instant, SystemTime},
 };
+use windows_sys::Win32::{
+    NetworkManagement::IpHelper::{
+        FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW,
+    },
+    Networking::WinSock::{
+        IpDadStateDeprecated, IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC,
+    },
+};
 
 type Types = HashMap<String, String>;
 type Endpoint = (IpAddr, u16, IpAddr, u16);
 type Owners = HashMap<Endpoint, String>;
 const UNKNOWN: &str = "未识别";
+const LOCAL: &str = "local";
+const UNKNOWN_DEVICE: &str = "unknown";
 const OFFLINE: &str = "等待 Clash 内核连接";
 const INVALID: &str = "Clash 返回的数据格式异常";
 const BAD_CONFIG: &str = "未找到 Clash 本机控制端口";
@@ -74,6 +84,7 @@ impl Capture {
         let client = self.client.as_mut().ok_or(OFFLINE)?;
         client.refresh()?;
         let payload = client.get("/connections")?;
+        self.engine.interfaces.update(&payload);
         let owners = socket_owners(&self.engine.needed(&payload), &mut self.profiles);
         self.engine.step(&payload, &client.types, &owners)
     }
@@ -349,13 +360,109 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+// This is Windows' own unicast address table, not a list of peers or routes.
+// No packets are sent. An unavailable table must not imply that every IP is remote.
+fn interface_addresses() -> Option<HashSet<IpAddr>> {
+    let mut table = null_mut();
+    if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) } != 0 || table.is_null() {
+        return None;
+    }
+    let mut addresses = HashSet::new();
+    // The OS allocates NumEntries rows starting at the variable-length Table field.
+    // Read only the union member indicated by si_family and copy out the address.
+    unsafe {
+        let start = std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>();
+        for row in std::slice::from_raw_parts(start, (*table).NumEntries as usize) {
+            if row.DadState != IpDadStatePreferred && row.DadState != IpDadStateDeprecated {
+                continue;
+            }
+            let ip = match row.Address.si_family {
+                AF_INET => IpAddr::V4(Ipv4Addr::from(
+                    row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
+                )),
+                AF_INET6 => IpAddr::V6(Ipv6Addr::from(row.Address.Ipv6.sin6_addr.u.Byte)),
+                _ => continue,
+            };
+            addresses.insert(canonical(ip));
+        }
+        FreeMibTable(table.cast());
+    }
+    Some(addresses)
+}
+
+fn parse_ip(raw: &str) -> Option<IpAddr> {
+    // A link-local IPv6 source may include a zone ID. Do not record adapter names.
+    let raw = raw.trim();
+    let raw = raw
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(raw);
+    let addr = match raw.split_once('%') {
+        Some((addr, zone)) if !zone.is_empty() && !zone.contains('%') => {
+            IpAddr::V6(addr.parse().ok()?)
+        }
+        _ => raw.parse().ok()?,
+    };
+    let ip = canonical(addr);
+    if ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast() || v4.octets()[0] == 0)
+    {
+        return None;
+    }
+    Some(ip)
+}
+
+fn source_ip(md: &Value) -> Option<IpAddr> {
+    parse_ip(md["sourceIP"].as_str()?)
+}
+
+#[derive(Default)]
+struct Interfaces {
+    addresses: Option<HashSet<IpAddr>>,
+    checked: Option<Instant>,
+}
+
+impl Interfaces {
+    fn update(&mut self, data: &Value) {
+        if self
+            .checked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        let needed = data["connections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| source_ip(&c["metadata"]))
+            .any(|ip| !ip.is_loopback());
+        if needed {
+            self.addresses = interface_addresses();
+            self.checked = Some(Instant::now());
+        }
+    }
+
+    fn local(&self, ip: IpAddr) -> bool {
+        ip.is_loopback() || self.addresses.as_ref().is_some_and(|ips| ips.contains(&ip))
+    }
+
+    fn device(&self, md: &Value) -> String {
+        match source_ip(md) {
+            Some(ip) if self.local(ip) => LOCAL.into(),
+            Some(ip) if self.addresses.is_some() => ip.to_string(),
+            _ => UNKNOWN_DEVICE.into(),
+        }
+    }
+}
+
 fn port(v: &Value) -> Option<u16> {
     v.as_u64()
         .and_then(|p| u16::try_from(p).ok())
         .or_else(|| v.as_str()?.parse().ok())
 }
 
-fn endpoint(md: &Value) -> Option<Endpoint> {
+fn endpoint(md: &Value, interfaces: &Interfaces) -> Option<Endpoint> {
     if !md["network"]
         .as_str()
         .unwrap_or("tcp")
@@ -363,9 +470,9 @@ fn endpoint(md: &Value) -> Option<Endpoint> {
     {
         return None;
     }
-    let src = canonical(md["sourceIP"].as_str()?.parse().ok()?);
-    let dst = canonical(md["inboundIP"].as_str()?.parse().ok()?);
-    if !src.is_loopback() || !dst.is_loopback() {
+    let src = source_ip(md)?;
+    let dst = parse_ip(md["inboundIP"].as_str()?)?;
+    if !interfaces.local(src) || !interfaces.local(dst) {
         return None;
     }
     Some((
@@ -509,9 +616,10 @@ struct Previous {
 struct Counter {
     previous: HashMap<String, Previous>,
     last: Option<[u64; 2]>,
+    interfaces: Interfaces,
 }
 
-fn add(rows: &mut Rows, key: (String, String, String), bytes: [u64; 2]) {
+fn add(rows: &mut Rows, key: (String, String, String, String), bytes: [u64; 2]) {
     let total = rows.entry(key).or_default();
     for i in 0..2 {
         total[i] = total[i].saturating_add(bytes[i]);
@@ -538,7 +646,7 @@ impl Counter {
                 if self.prior(conn).is_some_and(|old| old.resolved) {
                     return None;
                 }
-                endpoint(md)
+                endpoint(md, &self.interfaces)
             })
             .collect()
     }
@@ -574,16 +682,20 @@ impl Counter {
             let start = conn["start"].as_str().unwrap_or("");
             let md = &conn["metadata"];
             let prev = self.prior(conn);
-            let exe = process(md);
+            // For remote or indeterminate clients, even a process reported by
+            // Mihomo can describe a local intermediary rather than the source.
+            let device = self.interfaces.device(md);
+            let local = device == LOCAL;
+            let exe = if local { process(md) } else { "" };
             let mut app = exe;
-            let mut resolved = true;
-            if exe.is_empty() || is_browser(exe) {
+            let mut resolved = local;
+            if local && (exe.is_empty() || is_browser(exe)) {
                 // An initial owner lookup can race Windows' socket table. Keep the
                 // first sample but retry until a browser's actual PID is known.
                 resolved = false;
                 let cached = prev.filter(|p| p.resolved).map(|p| p.app.as_str());
                 let matched = cached.or_else(|| {
-                    endpoint(md)
+                    endpoint(md, &self.interfaces)
                         .and_then(|ep| owners.get(&ep))
                         .map(String::as_str)
                 });
@@ -603,7 +715,12 @@ impl Counter {
                 conn["upload"].as_u64().ok_or(INVALID)?,
                 conn["download"].as_u64().ok_or(INVALID)?,
             ];
-            let key = (route(conn, types).to_owned(), app.clone(), destination(md));
+            let key = (
+                route(conn, types).to_owned(),
+                app.clone(),
+                destination(md),
+                device,
+            );
             add(&mut live, key.clone(), bytes);
             if !reset {
                 let old = prev.map_or([0, 0], |p| p.bytes);
@@ -701,7 +818,7 @@ mod tests {
         let mut c = Counter::default();
         let types = Types::new();
         let data = payload(10, 20);
-        let ep = endpoint(&data["connections"][0]["metadata"]).unwrap();
+        let ep = endpoint(&data["connections"][0]["metadata"], &c.interfaces).unwrap();
         let wrong_port = (ep.0, ep.1, ep.2, 9000);
         let first = c
             .step(
@@ -721,7 +838,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            second.delta[&("未知".into(), label.into(), "example.org".into())],
+            second.delta[&(
+                "未知".into(),
+                label.into(),
+                "example.org".into(),
+                LOCAL.into()
+            )],
             [11, 2]
         );
         assert!(c.needed(&data).is_empty());
@@ -730,12 +852,143 @@ mod tests {
     #[test]
     fn nonlocal_or_udp_connections_do_not_get_tcp_owners() {
         let mut data = payload(10, 20);
+        let interfaces = Interfaces::default();
         let md = &mut data["connections"][0]["metadata"];
         md["network"] = json!("udp");
-        assert!(endpoint(md).is_none());
+        assert!(endpoint(md, &interfaces).is_none());
         md["network"] = json!("tcp");
         md["sourceIP"] = json!("192.0.2.1");
-        assert!(endpoint(md).is_none());
+        assert!(endpoint(md, &interfaces).is_none());
+    }
+
+    fn known_interfaces() -> Interfaces {
+        Interfaces {
+            addresses: Some(HashSet::from([
+                "192.0.2.10".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+            ])),
+            checked: Some(Instant::now()),
+        }
+    }
+
+    #[test]
+    fn device_normalization_and_unknown_sources() {
+        let interfaces = known_interfaces();
+        for (raw, expected) in [
+            ("127.0.0.2", LOCAL),
+            ("::1", LOCAL),
+            ("::ffff:127.0.0.1", LOCAL),
+            ("::ffff:192.0.2.10", LOCAL),
+            ("2001:0DB8::0001", LOCAL),
+            ("::ffff:192.0.2.27", "192.0.2.27"),
+            ("2001:0DB8::0027", "2001:db8::27"),
+            ("[fe80::003%14]", "fe80::3"),
+            ("0.0.0.0", UNKNOWN_DEVICE),
+            ("::ffff:0.0.0.0", UNKNOWN_DEVICE),
+            ("::", UNKNOWN_DEVICE),
+            ("224.0.0.1", UNKNOWN_DEVICE),
+            ("255.255.255.255", UNKNOWN_DEVICE),
+            ("ff02::1", UNKNOWN_DEVICE),
+            ("not-an-ip", UNKNOWN_DEVICE),
+        ] {
+            assert_eq!(interfaces.device(&json!({"sourceIP":raw})), expected);
+        }
+        assert_eq!(interfaces.device(&json!({})), UNKNOWN_DEVICE);
+        assert_eq!(
+            Interfaces::default().device(&json!({"sourceIP":"192.0.2.10"})),
+            UNKNOWN_DEVICE
+        );
+    }
+
+    #[test]
+    fn only_local_tcp_clients_can_borrow_owners() {
+        let mut data = payload(10, 20);
+        let md = &mut data["connections"][0]["metadata"];
+        md["sourceIP"] = json!("::ffff:192.0.2.10");
+        md["inboundIP"] = json!("192.0.2.10");
+        let interfaces = known_interfaces();
+        let ep = endpoint(md, &interfaces).unwrap();
+        assert_eq!(ep.0.to_string(), "192.0.2.10");
+        let mut c = Counter {
+            interfaces,
+            ..Counter::default()
+        };
+        let owners = Owners::from([(ep, "Gemini (Chrome) · #123456".into())]);
+        let first = c.step(&data, &Types::new(), &owners).unwrap();
+        assert_eq!(
+            first.live.keys().next().unwrap().1,
+            "Gemini (Chrome) · #123456"
+        );
+        for raw in ["192.0.2.11", "invalid"] {
+            data["connections"][0]["metadata"]["sourceIP"] = json!(raw);
+            assert!(c.needed(&data).is_empty());
+            let sample = c.step(&data, &Types::new(), &owners).unwrap();
+            assert_eq!(sample.live.keys().next().unwrap().1, UNKNOWN);
+        }
+    }
+
+    #[test]
+    fn per_device_domain_and_route_deltas_survive_resets() {
+        let mut c = Counter {
+            interfaces: known_interfaces(),
+            ..Counter::default()
+        };
+        let types = Types::from([("node".into(), "AnyTLS".into())]);
+        let mut data = json!({"connections":[], "uploadTotal":0,"downloadTotal":0});
+        c.step(&data, &types, &Owners::new()).unwrap();
+        for (n, (ip, network, chain)) in [
+            ("192.0.2.10", "tcp", "node"),
+            ("192.0.2.11", "tcp", "node"),
+            ("::ffff:192.0.2.11", "udp", "node"),
+            ("192.0.2.11", "udp", "DIRECT"),
+            ("2001:DB8::33", "udp", "node"),
+            ("", "tcp", "node"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            data["connections"].as_array_mut().unwrap().push(json!({
+                "id":n.to_string(), "start":"t", "chains":[chain,"selector"],
+                "upload":n+1, "download":1,
+                "metadata":{"sourceIP":ip,"network":network,"process":"chrome.exe","host":"same.example"}
+            }));
+        }
+        data["uploadTotal"] = json!(21);
+        data["downloadTotal"] = json!(6);
+        let first = c.step(&data, &types, &Owners::new()).unwrap();
+        assert_eq!(first.change, [21, 6]);
+        assert_eq!(first.delta, first.live);
+        assert_eq!(first.live.len(), 5);
+        let key = |route: &str, app: &str, ip: &str| {
+            (
+                route.to_string(),
+                app.to_string(),
+                "same.example".to_owned(),
+                ip.to_string(),
+            )
+        };
+        assert_eq!(first.live[&key("代理", "chrome.exe", LOCAL)], [1, 1]);
+        assert_eq!(first.live[&key("代理", UNKNOWN, "192.0.2.11")], [5, 2]);
+        assert_eq!(first.live[&key("直连", UNKNOWN, "192.0.2.11")], [4, 1]);
+        assert_eq!(first.live[&key("代理", UNKNOWN, "2001:db8::33")], [5, 1]);
+        assert_eq!(first.live[&key("代理", UNKNOWN, UNKNOWN_DEVICE)], [6, 1]);
+        data["uploadTotal"] = json!(20);
+        let reset = c.step(&data, &types, &Owners::new()).unwrap();
+        assert!(reset.delta.is_empty());
+        assert_eq!(reset.change, [0, 0]);
+        data["connections"][4]["upload"] = json!(7);
+        data["uploadTotal"] = json!(22);
+        let next = c.step(&data, &types, &Owners::new()).unwrap();
+        assert_eq!(next.delta.len(), 1);
+        assert_eq!(next.delta[&key("代理", UNKNOWN, "2001:db8::33")], [2, 0]);
+    }
+
+    #[test]
+    fn loopback_only_does_not_require_interface_listing() {
+        let mut interfaces = Interfaces::default();
+        interfaces.update(&payload(10, 20));
+        assert!(interfaces.checked.is_none());
+        assert_eq!(interfaces.device(&json!({"sourceIP":"::1"})), LOCAL);
     }
 
     #[test]
@@ -743,9 +996,14 @@ mod tests {
         let mut c = Counter::default();
         let types = Types::from([("node".into(), "Vless".into())]);
         let data = payload(10, 20);
-        let ep = endpoint(&data["connections"][0]["metadata"]).unwrap();
+        let ep = endpoint(&data["connections"][0]["metadata"], &c.interfaces).unwrap();
         let label = "Gemini (Chrome) · #123456";
-        let key = ("代理".into(), label.into(), "example.org".into());
+        let key = (
+            "代理".into(),
+            label.into(),
+            "example.org".into(),
+            LOCAL.into(),
+        );
         assert!(c.needed(&data).contains(&ep));
         let sample = c
             .step(&data, &types, &Owners::from([(ep, label.into())]))

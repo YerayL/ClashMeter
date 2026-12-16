@@ -1,8 +1,27 @@
 use crate::{
+    aliases::Aliases,
     profiles::{browser_exe, display_label},
     Rows,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+const REMOTE: &str = "\0devices";
+
+/// Only a source IP may be renamed. Local, legacy and gap buckets are not devices.
+pub fn remote_ip(key: &Key) -> Option<&str> {
+    (key.0 == REMOTE).then_some(key.1.as_deref()).flatten()
+}
+
+fn source_name<'a>(id: &'a str, aliases: &'a Aliases) -> &'a str {
+    match id {
+        "local" => "本机",
+        "unknown" => "来源未知",
+        "unassigned" => "未分摊",
+        "" => "历史未区分",
+        REMOTE => "其他设备",
+        ip => aliases.get(ip).map(String::as_str).unwrap_or(ip),
+    }
+}
 
 pub type Bytes = [u64; 2];
 pub const ROUTES: [&str; 4] = ["代理估算", "直连", "其他与未分摊", "全部流量"];
@@ -41,6 +60,9 @@ pub struct Report {
 
 #[derive(Default)]
 pub struct View {
+    pub devices: bool,
+    pub aliases: Aliases,
+    pub(crate) remote_collapsed: bool,
     pub split: bool,
     pub route: usize,
     pub search: String,
@@ -110,7 +132,9 @@ fn rank(a: &(&str, Bytes), b: &(&str, Bytes)) -> std::cmp::Ordering {
 impl View {
     pub fn select(&mut self, row: &Line, arrow: bool) {
         if row.branch && (!row.open || arrow) {
-            if row.open {
+            if row.key.0 == REMOTE {
+                self.remote_collapsed = row.open;
+            } else if row.open {
                 self.opened.remove(&row.key.0);
             } else {
                 self.opened.insert(row.key.0.clone());
@@ -126,7 +150,7 @@ impl View {
         let mut matches = Vec::new();
         let mut names = BTreeMap::<&str, BTreeSet<&str>>::new();
         let q = self.search.trim().to_lowercase();
-        for ((route, app, host), &v) in rows {
+        for ((route, app, host, device), &v) in rows {
             let index = match route.as_str() {
                 "代理" => 0,
                 "直连" => 1,
@@ -135,27 +159,61 @@ impl View {
             add(&mut result.sums[index], v);
             add(&mut result.sums[3], v);
             if self.route != 3 && index != self.route {
+                // Switching routes must not silently replace a selected client
+                // with the combined usage of all the other clients.
+                if self.devices
+                    && self.selected.as_ref().and_then(remote_ip) == Some(device.as_str())
+                {
+                    parents.entry(REMOTE).or_default();
+                    children
+                        .entry(REMOTE)
+                        .or_default()
+                        .entry(device.as_str())
+                        .or_default();
+                }
                 continue;
             }
-            let root = if self.split {
-                app.as_str()
+            let remote = !matches!(device.as_str(), "" | "local" | "unknown" | "unassigned");
+            let (root, member) = if self.devices {
+                if remote {
+                    (REMOTE, device.as_str())
+                } else {
+                    (device.as_str(), device.as_str())
+                }
+            } else if remote {
+                (REMOTE, REMOTE)
+            } else if self.split {
+                (app.as_str(), app.as_str())
             } else {
-                browser_exe(app)
+                (browser_exe(app), app.as_str())
             };
             if !q.is_empty()
                 && !app.to_lowercase().contains(&q)
                 && !root.to_lowercase().contains(&q)
                 && !host.to_lowercase().contains(&q)
+                && !device.to_lowercase().contains(&q)
+                && !source_name(device, &self.aliases)
+                    .to_lowercase()
+                    .contains(&q)
+                && !(remote && "其他设备".contains(&q))
             {
                 continue;
             }
-            names.entry(display_label(app)).or_default().insert(app);
+            if !self.devices {
+                names.entry(display_label(app)).or_default().insert(app);
+            }
             add(parents.entry(root).or_default(), v);
-            add(children.entry(root).or_default().entry(app).or_default(), v);
-            matches.push((root, app, host, v));
+            add(
+                children.entry(root).or_default().entry(member).or_default(),
+                v,
+            );
+            matches.push((root, member, host, v));
             result.total += size(v);
         }
         let label = |a: &str| -> String {
+            if self.devices || a == REMOTE {
+                return source_name(a, &self.aliases).to_owned();
+            }
             let short = display_label(a);
             if names.get(short).is_some_and(|s| s.len() > 1) {
                 a.to_owned()
@@ -165,11 +223,22 @@ impl View {
         };
         let mut roots: Vec<_> = parents.into_iter().collect();
         roots.sort_by(rank);
-        result.count = roots.len();
+        result.count = if self.devices {
+            usize::from(children.contains_key("local"))
+                + children.get(REMOTE).map_or(0, BTreeMap::len)
+        } else {
+            roots.len()
+        };
         for (a, value) in roots {
             let mut parts: Vec<_> = children.remove(a).unwrap().into_iter().collect();
             let branch = parts.iter().any(|(s, _)| *s != a);
-            let open = branch && (self.opened.contains(a) || !q.is_empty());
+            let open = branch
+                && (!q.is_empty()
+                    || if a == REMOTE {
+                        !self.remote_collapsed
+                    } else {
+                        self.opened.contains(a)
+                    });
             result.apps.push(Line {
                 key: Key(a.into(), None),
                 name: label(a),
@@ -180,7 +249,9 @@ impl View {
             if open {
                 parts.sort_by(rank);
                 for (app, value) in parts {
-                    let name = if app == a {
+                    let name = if self.devices {
+                        label(app)
+                    } else if app == a {
                         "默认及未区分".to_owned()
                     } else {
                         let long = label(app);
@@ -208,7 +279,12 @@ impl View {
             }
         }
         if self.selected.is_none() {
-            result.selected_name = "全部软件".into();
+            result.selected_name = if self.devices {
+                "全部设备"
+            } else {
+                "全部软件"
+            }
+            .into();
         }
         let mut hosts = BTreeMap::new();
         for (parent, app, host, v) in matches {
@@ -249,7 +325,7 @@ mod tests {
             ("Code.exe", "other.test", [15, 15]),
         ]
         .into_iter()
-        .map(|(a, h, v)| (("代理".into(), a.into(), h.into()), v))
+        .map(|(a, h, v)| (("代理".into(), a.into(), h.into(), "local".into()), v))
         .collect()
     }
     #[test]
@@ -300,6 +376,7 @@ mod tests {
                 "代理".into(),
                 "Gemini (Chrome) · #111111".into(),
                 "example.org".into(),
+                "local".into(),
             ),
             [0, 5],
         );
@@ -309,5 +386,106 @@ mod tests {
         assert_eq!(r.apps.len(), 5);
         assert_ne!(r.apps[1].name, r.apps[3].name);
         assert_eq!(r.total, 495);
+    }
+    fn devices() -> Rows {
+        [
+            ("代理", "chrome.exe", "local", [1, 9]),
+            ("代理", "未识别", "192.0.2.10", [4, 20]),
+            ("代理", "未识别", "192.0.2.11", [3, 7]),
+            ("直连", "未识别", "192.0.2.10", [3, 30]),
+            ("代理", "chrome.exe", "", [1, 1]),
+            ("代理", "未识别", "unknown", [2, 1]),
+            ("未知", "未分摊", "unassigned", [4, 0]),
+        ]
+        .into_iter()
+        .map(|(r, a, ip, p)| ((r.into(), a.into(), "example.org".into(), ip.into()), p))
+        .collect()
+    }
+    #[test]
+    fn remote_total_is_not_a_third_device_or_local_app() {
+        let rows = devices();
+        let mut view = View::default();
+        let apps = view.report(&rows);
+        assert_eq!(apps.sums, [[11, 38], [3, 30], [4, 0], [18, 68]]);
+        assert_eq!(
+            apps.apps
+                .iter()
+                .find(|x| x.name == "其他设备")
+                .unwrap()
+                .value,
+            [7, 27]
+        );
+        assert_eq!(
+            apps.apps.iter().find(|x| x.name == "未识别").unwrap().value,
+            [2, 1]
+        );
+        view.devices = true;
+        let d = view.report(&rows);
+        assert_eq!(d.count, 3);
+        assert_eq!(d.total, 49);
+        assert_eq!(d.hosts, vec![("example.org".to_owned(), [11, 38])]);
+        assert_eq!(
+            d.apps
+                .iter()
+                .find(|x| x.name == "历史未区分")
+                .unwrap()
+                .value,
+            [1, 1]
+        );
+        assert_eq!(
+            d.apps.iter().find(|x| x.name == "本机").unwrap().value,
+            [1, 9]
+        );
+        let group = d.apps.iter().find(|x| x.branch).unwrap();
+        view.select(group, true);
+        let collapsed = view.report(&rows);
+        assert_eq!(collapsed.selected_sum, [7, 27]);
+        assert_eq!(collapsed.total, d.total);
+        assert!(collapsed.apps.iter().all(|x| x.key.1.is_none()));
+    }
+    #[test]
+    fn identical_aliases_and_hosts_stay_separate_across_routes() {
+        let mut v = View {
+            devices: true,
+            route: 3,
+            ..View::default()
+        };
+        for ip in ["192.0.2.10", "192.0.2.11"] {
+            v.aliases.insert(ip.into(), "手机".into());
+        }
+        let mut r = v.report(&devices());
+        let app = r
+            .apps
+            .iter()
+            .find(|l| remote_ip(&l.key) == Some("192.0.2.10"))
+            .unwrap();
+        v.select(app, false);
+        r = v.report(&devices());
+        assert_eq!(r.selected_name, "手机");
+        assert_eq!(r.selected_sum, [7, 50]);
+        assert_eq!(r.total, 86);
+        v.route = 1;
+        assert_eq!(v.report(&devices()).selected_sum, [3, 30]);
+        v.selected = None;
+        v.route = 0;
+        v.search = "手机".into();
+        assert_eq!(v.report(&devices()).total, 34);
+        v.search = "192.0.2.11".into();
+        assert_eq!(v.report(&devices()).hosts[0].1, [3, 7]);
+        v.search = "历史未区分".into();
+        assert_eq!(v.report(&devices()).selected_sum, [1, 1]);
+    }
+    #[test]
+    fn device_without_direct_traffic_stays_selected() {
+        let mut v = View {
+            devices: true,
+            route: 1,
+            selected: Some(Key(REMOTE.into(), Some("192.0.2.11".into()))),
+            ..View::default()
+        };
+        let r = v.report(&devices());
+        assert_eq!(r.selected_sum, [0, 0]);
+        assert_eq!(r.selected_name, "192.0.2.11");
+        assert!(r.hosts.is_empty());
     }
 }

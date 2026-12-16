@@ -14,19 +14,29 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
-type Key = (String, String, String);
+type Key = (String, String, String, String);
 type Bytes = [u64; 2];
 type Result<T> = std::result::Result<T, String>;
 
-// The database schema and the empty-string key for core counters are shared
-// with the original desktop app. Only aggregated data is ever persisted.
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage (
+// Leave pre-device history in place. An empty device means a legacy record;
+// the all-empty key represents core totals in both versions.
+const LEGACY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage (
     day TEXT, route TEXT, app TEXT, host TEXT, up INTEGER, down INTEGER,
     PRIMARY KEY(day,route,app,host)) WITHOUT ROWID";
-const SELECT: &str = "SELECT route,app,host,SUM(up),SUM(down) FROM usage
-    WHERE day BETWEEN ? AND ? GROUP BY route,app,host";
-const UPSERT: &str = "INSERT INTO usage(day,route,app,host,up,down) VALUES(?,?,?,?,?,?)
-    ON CONFLICT(day,route,app,host) DO UPDATE SET
+const DEVICE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS usage_by_device (
+    day TEXT, route TEXT, app TEXT, host TEXT, device TEXT, up INTEGER, down INTEGER,
+    PRIMARY KEY(day,route,app,host,device)) WITHOUT ROWID";
+// Filter on each table's day index before combining. UNION ALL preserves
+// independent increments, including equal core totals recorded the same day.
+const SELECT: &str = "SELECT route,app,host,device,SUM(up),SUM(down) FROM (
+        SELECT route,app,host,'' AS device,up,down FROM usage WHERE day BETWEEN ?1 AND ?2
+        UNION ALL
+        SELECT route,app,host,device,up,down FROM usage_by_device WHERE day BETWEEN ?1 AND ?2
+    ) GROUP BY route,app,host,device";
+const DATES: &str = "SELECT day FROM usage UNION SELECT day FROM usage_by_device";
+const UPSERT: &str = "INSERT INTO usage_by_device(day,route,app,host,device,up,down)
+    VALUES(?,?,?,?,?,?,?)
+    ON CONFLICT(day,route,app,host,device) DO UPDATE SET
     up=up+excluded.up, down=down+excluded.down";
 
 // The system DLL provides the SQLite C ABI. Handles never leave this module.
@@ -141,7 +151,8 @@ impl Database {
         let db = Self { handle, api };
         db.check(status)?;
         db.check(unsafe { (db.api.sqlite3_busy_timeout)(handle, 1500) })?;
-        db.run(SCHEMA)?;
+        db.run(LEGACY_SCHEMA)?;
+        db.run(DEVICE_SCHEMA)?;
         Ok(db)
     }
 
@@ -184,8 +195,13 @@ impl Database {
         stmt.text(2, to)?;
         let mut rows = Rows::new();
         while stmt.next()? {
-            let key = (stmt.string(0)?, stmt.string(1)?, stmt.string(2)?);
-            let bytes = [3, 4].map(|column| {
+            let key = (
+                stmt.string(0)?,
+                stmt.string(1)?,
+                stmt.string(2)?,
+                stmt.string(3)?,
+            );
+            let bytes = [4, 5].map(|column| {
                 unsafe { (self.api.sqlite3_column_int64)(stmt.stmt, column) }.max(0) as u64
             });
             rows.insert(key, bytes);
@@ -199,12 +215,13 @@ impl Database {
             let insert = self.prepare(UPSERT)?;
             for (day, rows) in pending {
                 insert.text(1, day)?;
-                for ((route, app, host), [up, down]) in rows {
+                for ((route, app, host, device), [up, down]) in rows {
                     insert.text(2, route)?;
                     insert.text(3, app)?;
                     insert.text(4, host)?;
-                    insert.number(5, *up)?;
-                    insert.number(6, *down)?;
+                    insert.text(5, device)?;
+                    insert.number(6, *up)?;
+                    insert.number(7, *down)?;
                     insert.next()?;
                     // Reset preserves the bound day for the next row.
                     self.check(unsafe { (self.api.sqlite3_reset)(insert.stmt) })?;
@@ -345,6 +362,7 @@ fn with_gap(mut rows: Rows) -> Rows {
                     "未知".into(),
                     "未分摊".into(),
                     "短连接或断开前的流量等".into(),
+                    "unassigned".into(),
                 ),
                 gap,
             );
@@ -410,7 +428,7 @@ impl Book {
 
     pub fn dates(&self) -> Vec<String> {
         let mut days: BTreeSet<_> = self.pending.keys().cloned().collect();
-        if let Ok(stmt) = self.db.prepare("SELECT DISTINCT day FROM usage") {
+        if let Ok(stmt) = self.db.prepare(DATES) {
             while let Ok(true) = stmt.next() {
                 if let Ok(value) = stmt.string(0) {
                     days.insert(value);
@@ -665,8 +683,26 @@ mod tests {
         }
     }
 
+    fn on(device: &str) -> Key {
+        (
+            "代理".into(),
+            "Chrome · 示例".into(),
+            "example.org".into(),
+            device.into(),
+        )
+    }
+
     fn example() -> Key {
-        ("代理".into(), "Chrome · 示例".into(), "example.org".into())
+        on("local")
+    }
+
+    fn gap_key() -> Key {
+        (
+            "未知".into(),
+            "未分摊".into(),
+            "短连接或断开前的流量等".into(),
+            "unassigned".into(),
+        )
     }
 
     #[test]
@@ -674,11 +710,7 @@ mod tests {
         let dir = TempDir::new("records");
         let mut book = Book::open(&dir.0).unwrap();
         let rows = Rows::from([(example(), [3, 4])]);
-        let gap = (
-            "未知".into(),
-            "未分摊".into(),
-            "短连接或断开前的流量等".into(),
-        );
+        let gap = gap_key();
         book.accept(rows.clone(), Rows::new(), [0, 0]);
         assert_eq!(book.get("当前连接").unwrap(), rows);
         assert!(book.dates().is_empty());
@@ -723,11 +755,127 @@ mod tests {
         let old = book.get("2000-01-01").unwrap();
         assert_eq!(old.len(), 2);
         assert_eq!(
-            old[&("代理".into(), "chrome.exe".into(), "example.org".into())],
+            old[&(
+                "代理".into(),
+                "chrome.exe".into(),
+                "example.org".into(),
+                String::new()
+            )],
             [1, 2]
         );
         assert_eq!(book.get("全部记录").unwrap(), old);
         assert!(book.get("2000-01-02").unwrap().is_empty());
+    }
+
+    #[test]
+    fn mixed_history_adds_equal_core_increments_once_and_preserves_old_rows() {
+        let dir = TempDir::new("mixed");
+        // Simulate an upgrade from a database that predates device tracking.
+        {
+            let db = Database::open(&dir.0.join("traffic.sqlite3")).unwrap();
+            db.run("DROP TABLE usage_by_device").unwrap();
+            db.run(
+                "INSERT INTO usage VALUES
+                ('2000-01-01','代理','Chrome · 示例','example.org',1,2),
+                ('2000-01-01','','','',10,20),
+                ('2000-01-02','代理','Chrome · 示例','example.org',1,2),
+                ('2000-01-02','','','',10,20)",
+            )
+            .unwrap();
+        }
+        let mut book = Book::open(&dir.0).unwrap();
+        let old = Rows::from([(on(""), [1, 2]), (gap_key(), [9, 18])]);
+        assert_eq!(book.get("2000-01-01").unwrap(), old);
+        assert_eq!(book.get("2000-01-02").unwrap(), old);
+        book.pending.insert(
+            "2000-01-02".into(),
+            Rows::from([
+                (on("local"), [2, 3]),
+                (on("192.0.2.1"), [4, 7]),
+                (Key::default(), [10, 20]),
+            ]),
+        );
+        book.pending.insert(
+            "2000-01-03".into(),
+            Rows::from([(on("unknown"), [6, 8]), (Key::default(), [10, 20])]),
+        );
+        let mixed = Rows::from([
+            (on(""), [1, 2]),
+            (on("local"), [2, 3]),
+            (on("192.0.2.1"), [4, 7]),
+            (gap_key(), [13, 28]),
+        ]);
+        let all = Rows::from([
+            (on(""), [2, 4]),
+            (on("local"), [2, 3]),
+            (on("192.0.2.1"), [4, 7]),
+            (on("unknown"), [6, 8]),
+            (gap_key(), [26, 58]),
+        ]);
+        let days = ["2000-01-03", "2000-01-02", "2000-01-01"];
+        assert_eq!(book.get("2000-01-02").unwrap(), mixed);
+        assert_eq!(book.get("全部记录").unwrap(), all);
+        assert_eq!(book.dates(), days);
+        book.flush().unwrap();
+        assert_eq!(book.get("全部记录").unwrap(), all);
+        drop(book);
+
+        let mut reopened = Book::open(&dir.0).unwrap();
+        assert_eq!(reopened.dates(), days);
+        assert_eq!(reopened.get("2000-01-01").unwrap(), old);
+        assert_eq!(reopened.get("2000-01-02").unwrap(), mixed);
+        assert_eq!(reopened.get("全部记录").unwrap(), all);
+        let rows = reopened.db.read("2000-01-01", "2000-01-03").unwrap();
+        assert_eq!(rows[&Key::default()], [40, 80]);
+        let original = reopened
+            .db
+            .prepare("SELECT COUNT(*),SUM(up),SUM(down) FROM usage")
+            .unwrap();
+        assert!(original.next().unwrap());
+        assert_eq!(
+            [0, 1, 2].map(|i| original.string(i).unwrap()),
+            ["4", "22", "44"]
+        );
+    }
+
+    #[test]
+    fn device_totals_survive_cache_flush_and_restart_without_splitting_the_gap() {
+        let dir = TempDir::new("devices");
+        let mut book = Book::open(&dir.0).unwrap();
+        assert!(book.get("今天").unwrap().is_empty());
+        let first = Rows::from([
+            (on("local"), [2, 4]),
+            (on("192.0.2.1"), [3, 5]),
+            (on("2001:db8::1"), [7, 11]),
+            (on("unknown"), [13, 17]),
+        ]);
+        book.accept(first.clone(), first.clone(), [30, 42]);
+        assert_eq!(book.get("当前连接").unwrap(), first);
+        assert_eq!(book.get("今天").unwrap()[&gap_key()], [5, 5]);
+        book.flush().unwrap();
+        assert_eq!(book.get("今天").unwrap()[&gap_key()], [5, 5]);
+        let next = Rows::from([(on("local"), [3, 6]), (on("192.0.2.1"), [5, 9])]);
+        book.accept(next.clone(), next.clone(), [8, 16]);
+        assert_eq!(book.get("当前连接").unwrap(), next);
+        let expected = Rows::from([
+            (on("local"), [5, 10]),
+            (on("192.0.2.1"), [8, 14]),
+            (on("2001:db8::1"), [7, 11]),
+            (on("unknown"), [13, 17]),
+            (gap_key(), [5, 6]),
+        ]);
+        assert_eq!(book.get("今天").unwrap(), expected);
+        assert_eq!(book.get("本次统计").unwrap(), expected);
+        book.flush().unwrap();
+        drop(book);
+        let mut reopened = Book::open(&dir.0).unwrap();
+        assert!(reopened.get("本次统计").unwrap().is_empty());
+        assert!(reopened.get("当前连接").unwrap().is_empty());
+        assert_eq!(reopened.get("今天").unwrap(), expected);
+        assert_eq!(reopened.get("全部记录").unwrap(), expected);
+        let raw = reopened.db.read("", "9999-12-31").unwrap();
+        assert!(!raw.contains_key(&gap_key()));
+        assert_eq!(raw[&Key::default()], [38, 58]);
     }
 
     #[test]
